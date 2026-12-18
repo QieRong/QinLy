@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "my-catalog",
+  "name": "示例曲库服务",
+  "baseUrl": "https://music.example.com",
+  "searchPath": "/v1/search",
+  "playPath": "/v1/play",
+  "downloadPath": "/v1/download",
+  "recordingPath": "/v1/recording"
+}

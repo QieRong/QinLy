@@ -1,0 +1,308 @@
+package com.qinly.music.ui.screens
+
+import android.text.format.Formatter
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.qinly.music.data.Track
+import com.qinly.music.data.TrackSource
+import com.qinly.music.i18n.ActionText
+import com.qinly.music.i18n.LocalStrings
+import com.qinly.music.i18n.downloadCenter
+import com.qinly.music.playback.DownloadTaskRecord
+import com.qinly.music.playback.Downloader
+import com.qinly.music.ui.Hints
+import com.qinly.music.ui.LocalAudioCatalog
+import com.qinly.music.ui.components.Hairline
+import com.qinly.music.ui.components.IconAction
+import com.qinly.music.ui.components.ScrollableList
+import com.qinly.music.ui.components.TrackArtwork
+import com.qinly.music.ui.icons.Lucide
+import com.qinly.music.ui.theme.AppTypography
+import com.qinly.music.ui.theme.Palette
+
+/**
+ * 下载管理页（由「我的」快捷栏、「设置」与系统下载进度通知三处直达）：
+ * 按「进行中 / 待重试 / 已完成」分组展示持久下载记录，支持取消、单条重试、全部重试、移除与直达播放。
+ */
+@Composable
+internal fun DownloadsScreen(
+    palette: Palette,
+    onBack: () -> Unit,
+    onPlayTrack: (Track, List<Track>) -> Unit,
+) {
+    val s = LocalStrings.current
+    val dc = s.downloadCenter
+    val actions = ActionText.current
+    val context = LocalContext.current
+    val catalog = LocalAudioCatalog.current
+    val tasks by Downloader.tasks.collectAsState()
+
+    val activeTasks = remember(tasks) { tasks.filter { it.isActive } }
+    val failedTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Failed } }
+    val doneTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Done } }
+
+    fun playCompleted(record: DownloadTaskRecord) {
+        val local = catalog.tracks.orEmpty()
+        val matched = record.targetUri?.let { uri -> local.firstOrNull { it.uri == uri } }
+            ?: local.firstOrNull { it.title == record.track.title && it.artist == record.track.artist }
+            ?: record.targetUri?.let { uri ->
+                record.track.copy(uri = uri, source = TrackSource.Local)
+            }
+            ?: record.track
+        val queue = if (matched in local) local else listOf(matched)
+        onPlayTrack(matched, queue)
+    }
+
+    ScrollableList(palette) {
+        item {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconAction(Lucide.ChevronLeft, palette, s.back, onClick = onBack)
+                Text(
+                    text = dc.downloadManager,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                    style = AppTypography.displayMedium,
+                    color = palette.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (doneTasks.isNotEmpty()) {
+                    TextButton(
+                        onClick = { Downloader.clearDone(context) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(dc.clearCompleted, color = palette.accent)
+                    }
+                }
+            }
+            Hairline(palette)
+        }
+
+        if (tasks.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 32.dp, vertical = 56.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(Lucide.Download, null, tint = palette.onBackgroundMuted, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Text(dc.noDownloadTasks, style = AppTypography.titleMedium, color = palette.onBackground)
+                    Spacer(Modifier.height(6.dp))
+                    Text(dc.noDownloadTasksHint, style = AppTypography.bodyMedium, color = palette.onBackgroundMuted)
+                }
+            }
+            return@ScrollableList
+        }
+
+        if (activeTasks.isNotEmpty()) {
+            item {
+                DownloadSectionHeader(
+                    title = "${dc.activeSection} · ${activeTasks.size}",
+                    palette = palette,
+                    actionLabel = if (activeTasks.size > 1) dc.cancelAll else null,
+                    onAction = {
+                        val cancelled = Downloader.cancelAllActive()
+                        if (cancelled > 0) Hints.show("${actions.downloadCancelled} · ${s.songCount(cancelled)}")
+                    },
+                )
+            }
+            items(activeTasks, key = { "active:${it.taskId}" }) { rec ->
+                DownloadTaskRow(
+                    record = rec,
+                    palette = palette,
+                    onClick = null,
+                    onCancel = {
+                        if (Downloader.cancel(rec.taskId)) {
+                            Hints.show("${actions.downloadCancelled} · ${rec.track.title}")
+                        }
+                    },
+                    onRetry = null,
+                    onRemove = null,
+                )
+                Hairline(palette)
+            }
+        }
+
+        if (failedTasks.isNotEmpty()) {
+            item {
+                DownloadSectionHeader(
+                    title = "${dc.failedSection} · ${failedTasks.size}",
+                    palette = palette,
+                    actionLabel = if (failedTasks.size > 1) dc.retryAll else null,
+                    onAction = { Downloader.retryAllFailed(context) },
+                )
+            }
+            items(failedTasks, key = { "failed:${it.taskId}" }) { rec ->
+                DownloadTaskRow(
+                    record = rec,
+                    palette = palette,
+                    onClick = { Downloader.retry(context, rec.taskId) },
+                    onCancel = null,
+                    onRetry = { Downloader.retry(context, rec.taskId) },
+                    onRemove = { Downloader.removeRecord(context, rec.taskId) },
+                )
+                Hairline(palette)
+            }
+        }
+
+        if (doneTasks.isNotEmpty()) {
+            item {
+                DownloadSectionHeader(title = "${dc.completedSection} · ${doneTasks.size}", palette = palette)
+            }
+            items(doneTasks, key = { "done:${it.taskId}" }) { rec ->
+                DownloadTaskRow(
+                    record = rec,
+                    palette = palette,
+                    onClick = { playCompleted(rec) },
+                    onCancel = null,
+                    onRetry = null,
+                    onRemove = { Downloader.removeRecord(context, rec.taskId) },
+                )
+                Hairline(palette)
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
+    }
+}
+
+@Composable
+private fun DownloadSectionHeader(
+    title: String,
+    palette: Palette,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = AppTypography.titleMedium,
+            color = palette.onBackgroundMuted,
+            modifier = Modifier.weight(1f),
+        )
+        if (actionLabel != null && onAction != null) {
+            TextButton(onClick = onAction, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(actionLabel, color = palette.accent)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadTaskRow(
+    record: DownloadTaskRecord,
+    palette: Palette,
+    onClick: (() -> Unit)?,
+    onCancel: (() -> Unit)?,
+    onRetry: (() -> Unit)?,
+    onRemove: (() -> Unit)?,
+) {
+    val s = LocalStrings.current
+    val dc = s.downloadCenter
+    val context = LocalContext.current
+    val metaLine = when (record.phase) {
+        Downloader.Phase.Queued -> s.downloading
+        Downloader.Phase.Downloading -> {
+            val pct = (record.progress * 100).toInt().coerceIn(0, 99)
+            val bytes = if (record.totalBytes > 0L) {
+                "${Formatter.formatShortFileSize(context, record.writtenBytes)} / ${Formatter.formatShortFileSize(context, record.totalBytes)}"
+            } else if (record.writtenBytes > 0L) {
+                Formatter.formatShortFileSize(context, record.writtenBytes)
+            } else null
+            listOfNotNull(if (pct > 0) "$pct%" else s.downloading, bytes).joinToString(" · ")
+        }
+        Downloader.Phase.Tagging, Downloader.Phase.Importing -> s.downloading
+        Downloader.Phase.Done -> listOfNotNull(
+            record.track.artist.takeIf(String::isNotBlank),
+            record.container?.label,
+            record.actualBitrateKbps?.let { "${it}kbps" },
+        ).joinToString(" · ")
+        Downloader.Phase.Failed -> dc.errorLabel(record.errorCode)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TrackArtwork(record.track, size = 44)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = record.track.title,
+                style = AppTypography.bodyLarge,
+                color = palette.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = metaLine,
+                style = AppTypography.bodySmall,
+                color = if (record.phase == Downloader.Phase.Failed) palette.accent else palette.onBackgroundMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (record.isActive) {
+                Spacer(Modifier.height(2.dp))
+                if (record.phase == Downloader.Phase.Downloading && record.progress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { record.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accent,
+                        trackColor = palette.divider,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accent,
+                        trackColor = palette.divider,
+                    )
+                }
+            }
+        }
+        if (onCancel != null && (record.phase == Downloader.Phase.Queued || record.phase == Downloader.Phase.Downloading)) {
+            IconAction(Lucide.X, palette, s.cancelDownload, onClick = onCancel)
+        }
+        if (onRetry != null) {
+            IconAction(Lucide.RotateCw, palette, s.retry, onClick = onRetry)
+        }
+        if (onRemove != null) {
+            IconAction(Lucide.Trash2, palette, dc.removeRecord, onClick = onRemove)
+        }
+    }
+}

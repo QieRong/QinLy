@@ -1,0 +1,17 @@
+# 第三方开源组件与资产许可说明（Third-Party Notices）
+
+青律（Qinly）源码采用 MIT License（见根目录 `LICENSE`）。本应用在构建与运行中引用了以下第三方开源组件与数据资产，各自遵循其原始许可协议：
+
+| 组件 / 资产 | 版本 / 来源 | 许可协议 | 用途说明 |
+| --- | --- | --- | --- |
+| [AndroidX / Jetpack Compose / Material 3](https://developer.android.com/jetpack) | Compose BOM 2024.10.01 · Core KTX 1.13.1 · Activity 1.9.3 · Lifecycle 2.8.7 | Apache License 2.0 | Android 界面框架、主题与生命周期 |
+| [AndroidX Media3](https://github.com/androidx/media) | 1.4.1（ExoPlayer / Common / Session） | Apache License 2.0 | 本地与在线音频播放及系统媒体会话 |
+| [Kotlin Standard Library & Coroutines](https://github.com/JetBrains/kotlin) | Kotlin 2.0.21 | Apache License 2.0 | 编程语言与异步协程运行时 |
+| [Lucide Icons](https://lucide.dev) | ISC | ISC License | 全应用矢量线性图标（`ui/icons/LucideIcons.kt`） |
+| [OpenCC](https://github.com/BYVoid/OpenCC/tree/ver.1.1.9) | 1.1.9 词典（`TSCharacters.txt`、`TSPhrases.txt`） | Apache License 2.0 | 歌词繁简显示转换，原始许可文本随包内置于 `app/app/src/main/assets/opencc/LICENSE` |
+| [JUnit 4](https://junit.org/junit4/) | 4.13.2（仅测试依赖，不打入安装包） | Eclipse Public License 1.0 | JVM 单元测试框架 |
+
+## 外部公开数据接口与用户自定义音源声明
+
+- 联网歌词默认支持公开社区服务 [LRCLIB](https://lrclib.net)（可在应用设置中随时关闭或清除缓存）。
+- 本公开仓库与安装包不内置、不分发任何第三方外部解析脚本或受版权保护的音频内容；内置匿名默认通道初始全部关闭，所有外部音源均由用户通过 [青律音源配置 v1](docs/specs/qinly-source-v1.md) 或自备合规脚本自行导入并承担相应合规责任。
