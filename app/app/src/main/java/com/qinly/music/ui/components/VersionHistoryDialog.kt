@@ -67,7 +67,7 @@ internal data class VersionReleaseNote(
 
 /**
  * 历史版本更新与修复记录（严禁出现任何真实商业平台名）。
- * 新版本提供六语记录，旧版本沿用中英文记录。默认全部折叠，点击卡片平滑展开。
+ * 各版使用六语记录。默认全部折叠，点击卡片平滑展开。
  */
 internal object VersionHistoryData {
 
@@ -90,189 +90,172 @@ internal object VersionHistoryData {
     }
 
     fun notesFor(lang: String): List<VersionReleaseNote> {
-        val v061Sources = when (AppLanguage.resolve(lang)) {
-            AppLanguage.ZhHans -> "重构音源管理页为圆角分组卡片：默认音源固定为 A～D，新导入的自定义音源统一按源自身名称显示并同步搜索页与下载选源；同步优化搜索结果曲目编号与缩进排版。"
-            AppLanguage.ZhHant -> "重構音源管理頁為圓角分組卡片：預設音源固定為 A～D，新匯入的自訂音源統一依來源本身名稱顯示並同步搜尋頁與下載選源；同步最佳化搜尋結果曲目編號與縮排排版。"
-            AppLanguage.Ja -> "音源管理を角丸カード構成に刷新し、既定ソースは A〜D に統一、追加したカスタム音源は元の名前で検索・ダウンロード画面と同期表示。検索結果の番号表示と区切りも整えました。"
-            AppLanguage.Ko -> "음원 관리 화면을 둥근 카드 그룹으로 개편했습니다. 기본 음원은 A~D로 유지하고 새로 가져온 음원은 원래 이름으로 검색 및 다운로드와 동기화되며, 검색 목록 정렬도 다듬었습니다."
-            AppLanguage.Es -> "Rediseñamos Fuentes con tarjetas agrupadas: las fuentes predeterminadas son A–D y las importadas muestran su nombre real en Búsqueda y Descargas. También mejoramos el diseño de la lista de resultados."
-            AppLanguage.En, AppLanguage.System -> "Redesigned Music sources with rounded grouped cards: default sources stay A–D while imported sources use their own names across Search and Downloads, plus cleaner numbered search results."
+        val language = AppLanguage.resolve(lang)
+        fun line(hans: String, hant: String, en: String, ja: String, ko: String, es: String) = when (language) {
+            AppLanguage.ZhHans -> hans
+            AppLanguage.ZhHant -> hant
+            AppLanguage.Ja -> ja
+            AppLanguage.Ko -> ko
+            AppLanguage.Es -> es
+            AppLanguage.En, AppLanguage.System -> en
         }
-        val v061Menu = when (AppLanguage.resolve(lang)) {
-            AppLanguage.ZhHans -> "本地音乐页恢复顶栏独立排序图标（点开勾选按歌名或添加时间），精简右上角更多菜单为常用操作与紧凑短音频过滤胶囊，并全站统一深浅双主题高对比浮层边框。"
-            AppLanguage.ZhHant -> "本機音樂頁恢復頂欄獨立排序圖示（點開勾選依歌名或加入時間），精簡右上角更多選單為常用操作與緊湊短音訊過濾膠囊，並全站統一深淺雙主題高對比浮層邊框。"
-            AppLanguage.Ja -> "ローカル音楽の上部バーに独立した並び替えアイコンを復活させ、その他メニューを整理。ライト・ダーク両テーマで見やすい枠線付きメニューに統一しました。"
-            AppLanguage.Ko -> "로컬 음악 상단에 정렬 아이콘을 복원하고 더 보기 메뉴를 간결하게 정리했으며, 라이트·다크 테마 모두에서 경계가 선명한 메뉴 스타일을 적용했습니다."
-            AppLanguage.Es -> "Restauramos el icono de orden en Música local, simplificamos el menú adicional con filtros compactos y unificamos bordes claros para temas claro y oscuro."
-            AppLanguage.En, AppLanguage.System -> "Restored the top-bar sort icon in Local music, streamlined the overflow menu with compact duration filters, and added crisp themed borders to dropdown menus."
-        }
-        val highlight = when (AppLanguage.resolve(lang)) {
-            AppLanguage.ZhHans -> "搜索和音源管理实时同步外部音源状态，支持便捷切换、移除与导入自定义音源。"
-            AppLanguage.ZhHant -> "搜尋和音源管理即時同步外部音源狀態，支援便捷切換、移除與匯入自訂音源。"
-            AppLanguage.Ja -> "検索と音源管理で外部音源の状態をリアルタイム同期し、切り替え・削除・カスタム音源のインポートに対応しました。"
-            AppLanguage.Ko -> "검색과 음원 관리에서 외부 음원 상태를 실시간으로 동기화하고 전환, 삭제 및 사용자 지정 음원 가져오기를 지원합니다."
-            AppLanguage.Es -> "Buscar y Fuentes sincronizan en tiempo real el estado de las fuentes externas para alternarlas, quitarlas o importar fuentes personalizadas."
-            AppLanguage.En, AppLanguage.System -> "Search and Music sources now stay in sync for external sources, letting you toggle, remove, and import custom sources seamlessly."
-        }
-        val lyrics = when (AppLanguage.resolve(lang)) {
-            AppLanguage.ZhHans -> "编辑歌曲时可左右滑动预览完整歌词。使用歌词会立即生效，其他修改仍需保存。主题选项和协议按钮会随可用空间调整排列。"
-            AppLanguage.ZhHant -> "編輯歌曲時可左右滑動預覽完整歌詞。使用歌詞會立即生效，其他變更仍需儲存。主題選項與協議按鈕會依可用空間調整排列。"
-            AppLanguage.Ja -> "曲の編集中に左右にスワイプして歌詞全文を比較できます。歌詞はすぐに適用され、その他の編集は保存が必要です。テーマと規約のボタン配置も画面に合わせて変わります。"
-            AppLanguage.Ko -> "곡 편집 중 좌우로 밀어 전체 가사를 비교할 수 있습니다. 가사는 바로 적용되며 다른 변경 사항은 저장해야 합니다. 테마와 약관 버튼도 화면에 맞게 배치됩니다."
-            AppLanguage.Es -> "Desliza para comparar letras completas al editar una canción. La letra se aplica al instante. Guarda los demás cambios por separado. Los botones de tema y del acuerdo se adaptan al espacio disponible."
-            AppLanguage.En, AppLanguage.System -> "Swipe to compare full lyrics while editing a song. Lyrics apply immediately. Save other edits separately. Theme options and agreement buttons now fit the available space."
-        }
-        val previous = if (AppLanguage.isChinese(lang)) chineseNotes else englishNotes
         return listOf(
-            VersionReleaseNote("v0.6.1", "2026-12-18", listOf(v061Sources, v061Menu)),
-            VersionReleaseNote("v0.6.0", "2026-12-18", listOf(highlight, lyrics)),
-        ) + previous
+            VersionReleaseNote("v0.7.0.1", "2026-12-24", listOf(
+                line(
+                    "在搜索框旁切换曲库，长列表支持按名称筛选。",
+                    "在搜尋欄旁切換曲庫，清單較長時可依名稱篩選。",
+                    "Switch catalogs beside the search box and filter long lists by name.",
+                    "検索欄の横でライブラリを切り替え、長い一覧を名前で絞り込めます。",
+                    "검색창 옆에서 보관함을 전환하고 긴 목록을 이름으로 필터링할 수 있습니다.",
+                    "Cambia de catálogo junto al buscador y filtra las listas largas por nombre.",
+                ),
+                line(
+                    "重试下载时沿用首次选择。",
+                    "重試下載時沿用第一次的選擇。",
+                    "Download retries keep your original choice.",
+                    "再ダウンロード時も最初の選択を引き継ぎます。",
+                    "다운로드를 다시 시도할 때 처음 선택한 설정을 유지합니다.",
+                    "Al reintentar una descarga se conserva la selección inicial.",
+                ),
+            )),
+            VersionReleaseNote("v0.7.0.0", "2026-12-24", listOf(
+                line(
+                    "轻点封面或歌名即可查看全屏歌词。平板上可双击分隔线恢复居中布局。",
+                    "輕點封面或歌名即可查看全螢幕歌詞。在平板上點兩下分隔線即可恢復置中配置。",
+                    "Tap the cover or title for full-screen lyrics. Double-tap the tablet divider to center it.",
+                    "ジャケットや曲名をタップすると歌詞を全画面で表示できます。タブレットでは仕切りをダブルタップすると中央に戻ります。",
+                    "표지나 제목을 누르면 전체 화면 가사가 열립니다. 태블릿에서 구분선을 두 번 누르면 중앙으로 돌아옵니다.",
+                    "Toca la portada o el título para ver la letra a pantalla completa. En la tableta, toca dos veces el divisor para centrarlo.",
+                ),
+                line(
+                    "听歌回顾可查看常听曲目和活跃时段，统计数据可随备份恢复。",
+                    "聆聽回顧可查看常聽歌曲和活躍時段，統計資料可隨備份還原。",
+                    "Review favorite tracks and listening times, and restore your listening stats from a backup.",
+                    "よく聴く曲や時間帯を振り返り、バックアップから再生統計を復元できます。",
+                    "자주 듣는 곡과 시간대를 확인하고 백업에서 청취 통계를 복원할 수 있습니다.",
+                    "Consulta tus canciones y horarios habituales y recupera las estadísticas desde una copia de seguridad.",
+                ),
+            )),
+            VersionReleaseNote("v0.6.1.0", "2026-12-18", listOf(
+                line(
+                    "本地音乐可按歌名或添加时间排序，搜索结果显示曲目序号。",
+                    "本機音樂可依歌名或加入時間排序，搜尋結果會顯示曲目編號。",
+                    "Sort local music by title or date added and see numbered search results.",
+                    "端末の曲を曲名や追加日で並べ替え、検索結果を番号付きで表示できます。",
+                    "기기의 음악을 제목이나 추가 날짜순으로 정렬하고 검색 결과에서 곡 번호를 볼 수 있습니다.",
+                    "Ordena tu música por título o fecha de incorporación y consulta los resultados numerados.",
+                ),
+            )),
+            VersionReleaseNote("v0.6.0.0", "2026-12-18", listOf(
+                line(
+                    "编辑歌曲时可左右滑动预览完整歌词，选中后立即生效。",
+                    "編輯歌曲時可左右滑動預覽完整歌詞，選取後立即套用。",
+                    "Swipe through full lyrics while editing a song and apply your choice immediately.",
+                    "曲の編集時に歌詞をスワイプして比較し、すぐに適用できます。",
+                    "곡 편집 중 좌우로 밀어 전체 가사를 비교하고 바로 적용할 수 있습니다.",
+                    "Desliza para comparar letras completas al editar una canción y aplica la que elijas al instante.",
+                ),
+            )),
+            VersionReleaseNote("v0.5.1.0", "2026-12-18", listOf(
+                line(
+                    "可选择在线播放音质，轻点版本号即可展开更新记录。",
+                    "可選擇線上播放音質，輕點版本號碼即可展開更新記錄。",
+                    "Choose streaming quality and tap a version to expand its notes.",
+                    "ストリーミング音質を選択でき、バージョンごとに更新内容を開けます。",
+                    "스트리밍 음질을 선택하고 버전별 업데이트 내용을 펼쳐 볼 수 있습니다.",
+                    "Elige la calidad de reproducción y consulta los cambios de cada versión.",
+                ),
+            )),
+            VersionReleaseNote("v0.5.0.0", "2026-12-18", listOf(
+                line(
+                    "可备份与恢复曲库、关联本地文件夹并过滤短音频。",
+                    "可備份與還原曲庫、連結本機資料夾並篩選短音訊。",
+                    "Back up and restore your library, link local folders and filter short clips.",
+                    "ライブラリのバックアップと復元、フォルダの連携、短い音声の絞り込みに対応しました。",
+                    "보관함 백업과 복원, 폴더 연결, 짧은 오디오 필터링을 지원합니다.",
+                    "Guarda y restaura tu biblioteca, vincula carpetas y filtra los clips breves.",
+                ),
+                line(
+                    "拖动歌词可浏览其他段落，轻点某句即可跳播。",
+                    "拖曳歌詞可瀏覽其他段落，輕點某句即可跳至該處播放。",
+                    "Scroll to browse lyrics or tap a line to jump to it.",
+                    "歌詞をスクロールして読み、行をタップしてその位置から再生できます。",
+                    "가사를 스크롤하고 원하는 줄을 눌러 해당 위치로 이동할 수 있습니다.",
+                    "Desplázate por la letra y toca una línea para saltar a ese punto.",
+                ),
+            )),
+            VersionReleaseNote("v0.4.1.0", "2026-12-18", listOf(
+                line(
+                    "本地和已下载歌曲支持无缝播放，可按曲目或专辑调整回放增益。",
+                    "本機和已下載歌曲支援無縫播放，可依曲目或專輯調整播放增益。",
+                    "Play local and downloaded tracks without gaps and adjust ReplayGain by track or album.",
+                    "端末の曲とダウンロード済みの曲のギャップレス再生、曲別・アルバム別の音量調整に対応しました。",
+                    "기기 및 다운로드 곡의 끊김 없는 재생과 곡별·앨범별 음량 조절을 지원합니다.",
+                    "Reproduce música local y descargada sin pausas y ajusta la ganancia por pista o álbum.",
+                ),
+            )),
+            VersionReleaseNote("v0.4.0.0", "2026-12-18", listOf(
+                line(
+                    "下载管理支持批量操作、断点续传和写入歌曲信息。",
+                    "下載管理支援批次操作、接續下載及寫入歌曲資訊。",
+                    "Manage downloads in batches, resume transfers and save song tags.",
+                    "一括ダウンロード、途中からの再開、曲情報の書き込みに対応しました。",
+                    "일괄 다운로드, 이어받기, 곡 정보 저장을 지원합니다.",
+                    "Gestiona descargas por lotes, reanúdalas y guarda las etiquetas de las canciones.",
+                ),
+            )),
+            VersionReleaseNote("v0.3.2.0", "2026-12-17", listOf(
+                line(
+                    "桌面歌词可选择五种描边颜色，返回青律时自动隐藏。",
+                    "桌面歌詞可選擇五種描邊顏色，返回青律時會自動隱藏。",
+                    "Choose from five outline colors for floating lyrics. They hide when you return to Qinly.",
+                    "フローティング歌詞の縁取りを5色から選べます。アプリに戻ると自動で隠れます。",
+                    "플로팅 가사의 윤곽선 색상 5가지 중 하나를 선택할 수 있고 앱으로 돌아오면 가사가 숨겨집니다.",
+                    "Elige entre cinco colores de contorno para la letra flotante. Se oculta al volver a Qinly.",
+                ),
+            )),
+            VersionReleaseNote("v0.3.1.0", "2026-12-17", listOf(
+                line(
+                    "推荐歌单支持分类筛选，歌单顶部可直接随机播放。",
+                    "推薦歌單支援分類篩選，可從歌單頂端直接隨機播放。",
+                    "Filter recommended playlists by category and shuffle from the playlist header.",
+                    "おすすめのプレイリストを分類で絞り込み、上部からシャッフル再生できます。",
+                    "추천 재생목록을 분류별로 찾고 상단에서 셔플 재생할 수 있습니다.",
+                    "Filtra las listas recomendadas por categoría y activa el modo aleatorio desde la cabecera.",
+                ),
+            )),
+            VersionReleaseNote("v0.3.0.0", "2026-12-16", listOf(
+                line(
+                    "界面支持六种语言和深浅主题，歌词可切换译文与注音。",
+                    "介面支援六種語言及深淺色主題，歌詞可切換譯文與標音。",
+                    "Choose from six languages, light and dark themes, lyric translations and pronunciation guides.",
+                    "6言語、ライト・ダークテーマ、歌詞の翻訳と読み仮名に対応しました。",
+                    "6개 언어, 밝은 테마와 어두운 테마, 가사 번역과 발음 표기를 지원합니다.",
+                    "Elige entre seis idiomas, temas claro y oscuro, traducciones y guías de pronunciación.",
+                ),
+            )),
+            VersionReleaseNote("v0.2.0.0", "2026-12-14", listOf(
+                line(
+                    "可创建歌单、收藏歌曲、调整队列顺序和设置睡眠定时。",
+                    "可建立歌單、收藏歌曲、調整佇列順序及設定睡眠計時器。",
+                    "Create playlists, save favorites, reorder the queue and set a sleep timer.",
+                    "プレイリストの作成、お気に入り登録、キューの並べ替え、スリープタイマーに対応しました。",
+                    "재생목록 생성, 즐겨찾기, 대기열 순서 변경, 취침 타이머를 지원합니다.",
+                    "Crea listas, guarda favoritos, reordena la cola y programa el temporizador de apagado.",
+                ),
+            )),
+            VersionReleaseNote("v0.1.0.0", "2026-12-10", listOf(
+                line(
+                    "支持本地音乐后台播放和系统媒体控制，适配手机与平板。",
+                    "支援本機音樂背景播放及系統媒體控制，適用於手機與平板。",
+                    "Play local music in the background and use system media controls on phones and tablets.",
+                    "スマートフォンとタブレットで端末内の音楽のバックグラウンド再生とシステム操作に対応しました。",
+                    "휴대전화와 태블릿에서 로컬 음악 백그라운드 재생과 시스템 미디어 제어를 지원합니다.",
+                    "Reproduce música local en segundo plano con los controles del sistema en móviles y tabletas.",
+                ),
+            )),
+        )
     }
-
-    private val chineseNotes = listOf(
-        VersionReleaseNote(
-            version = "v0.5.1",
-            date = "2026-12-18",
-            highlights = listOf(
-                "修复音源 A / B / C 榜单及搜索中部分受限曲目直接播放失败的问题：自动在同源站内检索完整可播替代版本，并移除跨源回落前 3 源截断与过严时长限制。",
-                "新增设置页「在线播放音质」选项（默认中档高品 320k，可选标准 128k 或最高可用无损优先），下载弹窗严格按当前音源实际支持品质动态展示并供自由选择。",
-                "优化设置页「历史版本记录」交互：默认折叠各版本卡片，点击任意版本平滑展开或收起详细记录。",
-                "升级音源管理页一键刷新：同步自动更新所有远程/本地解析脚本、链接导入的自定义音源并清理直链缓存与熔断状态。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.5.0",
-            date = "2026-12-18",
-            highlights = listOf(
-                "强化首启与设置页同步的用户协议与免责声明（v5），明确非商业开源性质及第三方下载内容 24 小时自行删除要求。",
-                "修复全屏与平板歌词页拖动松手不回正的问题（停稳 1.2 秒平滑回当前句），点击歌词精准跳播；新增歌词工作台（来源展示与逐曲 ±0.5s 时间轴偏移）。",
-                "已匹配歌词与专辑封面迁入永久数据目录（自动无损迁移老缓存），常规清理缓存与系统清理均不删除；新增 100 MiB 临时缓存软上限与一键「仅离线模式」。",
-                "新增「数据备份与恢复」独立页（SAF JSON 导出、SHA-256 校验、跨机曲目指纹匹配与合并/覆盖事务回滚）。",
-                "本地音乐支持关联外部文件夹（不复制原文件）、重新扫描与短音频过滤（默认 < 30 秒，可选关/30s/60s），切回本地页自动静默刷新并修复自下载与外部下载曲目漏刷问题。",
-                "修复首次单曲下载偶发提示「暂无可用直链」、点重试即成功的竞态与直链重复请求问题。",
-                "优化歌单/榜单头部随机播放为纯图标强调色胶囊（彻底消除「随…」截断），净化在线榜单标题；悬浮定位准星与右侧细滚动条实现 1.2 秒同帧同步显隐。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.4.1",
-            date = "2026-12-18",
-            highlights = listOf(
-                "还原本地页并在自建歌单、我喜欢、最近播放与在线榜单详情统一配备右下角双主题悬浮定位准星，移除底部黑边。",
-                "新增本地与已下载曲目无缝播放（Gapless）及 20 秒低频恢复检查点。",
-                "将 100ms 播放进度流下沉至迷你条/播控/歌词叶组件，配合 120Hz 高刷窗口适配与封面双池缓存显著降低滑行重组。",
-                "新增独立音频处理器的 ReplayGain 回放增益（支持 ID3/FLAC/M4A/Opus 标签、关/曲目/专辑模式、预放大与防削波）。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.4.0",
-            date = "2026-12-18",
-            highlights = listOf(
-                "上线持久化下载管理中心与前台保活服务，支持断点续传、多容器校验与零依赖 FLAC/MP3 标签写入。",
-                "全站补齐单曲与人性化批量下载（搜索页/榜单/歌单/收藏多选与跨源补齐），已下载曲目优先零流量秒播。",
-                "音源管理页支持解析脚本与曲库通道分区管理、自由开关与一键连接测试；完成 MIT 开源工程化与 16 KB 对齐规范。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.3.2",
-            date = "2026-12-17",
-            highlights = listOf(
-                "升级护眼 360ms 同步语义色渐变与柔化切歌动效，全站图标统一至 Lucide 线性体系。",
-                "桌面悬浮歌词改为纯无底描边 5 色方案，并确保青律处于前台时自动隐藏不遮挡。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.3.0",
-            date = "2026-12-16",
-            highlights = listOf(
-                "上线无头兼容脚本运行时与多源匿名体系（音源 A~F、词库通道），支持六语种国际化界面与深浅双主题。",
-                "支持外文歌词译文、注音分轨切换、锁屏与车载蓝牙单行歌词推送及多段硬件均衡器。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.2.0",
-            date = "2026-12-14",
-            highlights = listOf(
-                "完善本地曲库管理、自建歌单、我喜欢、播放队列重排、睡眠定时与本地曲目信息/歌词编辑。",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.1.0",
-            date = "2026-12-10",
-            highlights = listOf(
-                "青律（Qinly）首个本地音频播放器基线发布：支持 Media3 后台播放、系统媒体控件与手机/平板自适应界面。",
-            ),
-        ),
-    )
-
-    private val englishNotes = listOf(
-        VersionReleaseNote(
-            version = "v0.5.1",
-            date = "2026-12-18",
-            highlights = listOf(
-                "Fixed playback failures on restricted chart/search tracks across sources A/B/C with automatic same-source free full-track fallback and full cross-source channel resolution.",
-                "Added Streaming Quality preference in Settings (default medium High 320k, optional Standard 128k or Highest lossless-first) and aligned Download quality tiers with each source's actual capabilities.",
-                "Made Version History entries collapsed by default with smooth tap-to-expand cards.",
-                "Upgraded Sources refresh button to auto-update remote/local parser scripts, link-imported v1 JSON sources, and reset cached stream links and circuit breakers.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.5.0",
-            date = "2026-12-18",
-            highlights = listOf(
-                "Strengthened user agreement & disclaimer (v5, synced in Settings) clarifying non-commercial open-source nature and 24-hour deletion for third-party downloads.",
-                "Fixed lyrics auto-recentering after scrolling (1.2s smooth return to active line) and accurate tap-to-seek; added Lyrics Workbench with source display and per-track ±0.5s timing offset.",
-                "Moved matched lyrics and album covers into permanent app storage (lossless auto-migration) so clearing cache preserves them; added 100 MiB temp cache soft limit and Offline-only mode.",
-                "Added dedicated Backup & Restore screen (SAF JSON export, SHA-256 verification, cross-device track fingerprint matching, merge/overwrite rollback).",
-                "Added external music folder linking without copying files, manual library rescan, short-audio filter (default <30s), and silent auto-refresh when returning to Local tab.",
-                "Fixed first-attempt download link errors caused by preview double-fetching, script cold-start races, and disabled cross-source fallback.",
-                "Updated playlist header shuffle button to a clean icon-only accent pill (never truncates), sanitized chart titles, and synced locate FAB with the thin scrollbar (1.2s).",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.4.1",
-            date = "2026-12-18",
-            highlights = listOf(
-                "Restored floating locate-current FAB across Local, playlists, favorites, and charts with dual-theme styling and zero bottom bar gap.",
-                "Added gapless playback for local/downloaded tracks, 120Hz display refresh preference, decoupled 100ms progress updates, and ReplayGain AudioProcessor.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.4.0",
-            date = "2026-12-18",
-            highlights = listOf(
-                "Added persistent Download Manager with foreground service, resumable transfers, FLAC/MP3 tagging, batch downloads, and offline playback priority for downloaded tracks.",
-                "Organized source management into parser scripts & catalog channels with connection tests; completed MIT open-source setup and 16 KB page alignment.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.3.2",
-            date = "2026-12-17",
-            highlights = listOf(
-                "Added 360ms eye-friendly theme transitions, unified Lucide iconography, and clean borderless 5-color desktop lyrics hidden while Qinly is in foreground.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.3.0",
-            date = "2026-12-16",
-            highlights = listOf(
-                "Added headless compatible script runtime, 6-language UI, dual-track lyric translation/reading toggles, lock-screen/Bluetooth lyrics, and multi-band equalizer.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.2.0",
-            date = "2026-12-14",
-            highlights = listOf(
-                "Added custom playlists, favorites, queue reordering, sleep timer, and local track/lyrics editing.",
-            ),
-        ),
-        VersionReleaseNote(
-            version = "v0.1.0",
-            date = "2026-12-10",
-            highlights = listOf(
-                "Initial Qinly baseline: Media3 background playback, system media controls, and phone/tablet adaptive layouts.",
-            ),
-        ),
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

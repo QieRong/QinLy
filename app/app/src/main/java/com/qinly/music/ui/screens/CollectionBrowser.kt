@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,7 +43,9 @@ import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.components.BatchDownloadBottomBar
 import com.qinly.music.ui.components.BatchSelectionTopBar
+import com.qinly.music.ui.components.CollectionGridSkeleton
 import com.qinly.music.ui.components.Hairline
+import com.qinly.music.ui.components.TrackListSkeleton
 import com.qinly.music.ui.components.TrackRow
 import com.qinly.music.ui.components.rememberOwnedTrackIds
 import com.qinly.music.ui.icons.Lucide
@@ -67,7 +70,7 @@ internal fun collectionBlocks(
     val supportsDiscover = platform in setOf("kw", "wy", "tx", "kg")
     var retry by remember(platform) { mutableIntStateOf(0) }
     var chartsFailed by remember(platform) { mutableStateOf(false) }
-    var chartsExpanded by remember(platform) { mutableStateOf(false) }
+    val chartsExpanded = state.isChartsExpanded(platform)
     var groupsFailed by remember(platform) { mutableStateOf(false) }
     val group = platform?.let { state.selectedGroupByPlatform[it] }
     val tag = platform?.let { state.selectedTagByPlatform[it] }
@@ -135,7 +138,7 @@ internal fun collectionBlocks(
                     )
                     if (charts != null && charts.size > DEFAULT_VISIBLE_CHARTS) {
                         TextButton(
-                            onClick = { chartsExpanded = !chartsExpanded },
+                            onClick = { state.setChartsExpanded(platform, !chartsExpanded) },
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(
@@ -147,7 +150,10 @@ internal fun collectionBlocks(
                 }
             }
             if (charts == null) {
-                item { LoadStatus(chartsFailed, palette) { retry++ } }
+                item {
+                    if (chartsFailed) LoadStatus(true, palette) { retry++ }
+                    else CollectionGridSkeleton(palette, itemCount = DEFAULT_VISIBLE_CHARTS)
+                }
             } else if (charts.isEmpty()) {
                 item { EmptyDiscoverCard(sm.noDiscoverContent, palette) }
             } else {
@@ -162,18 +168,22 @@ internal fun collectionBlocks(
                 if (groupsFailed && groups.isEmpty()) LoadStatus(true, palette) { retry++ }
                 if (groups.isNotEmpty()) {
                     CategoryStrip(
-                        listOf(s.hottest) + groups.map { it.name },
-                        (group?.let { groups.indexOf(it) } ?: -1) + 1,
-                        palette,
+                        names = listOf(s.hottest) + groups.map { it.name },
+                        selected = (group?.let { groups.indexOf(it) } ?: -1) + 1,
+                        scrollKey = "$platform:group",
+                        session = state,
+                        palette = palette,
                     ) { i ->
                         val next = groups.getOrNull(i - 1)
                         state.select(platform, next, next?.tags?.firstOrNull())
                     }
                     if (group != null) key(platform, group) {
                         CategoryStrip(
-                            group.tags.map { it.name },
-                            tag?.let { group.tags.indexOf(it) } ?: -1,
-                            palette,
+                            names = group.tags.map { it.name },
+                            selected = tag?.let { group.tags.indexOf(it) } ?: -1,
+                            scrollKey = "$platform:tag:${group.name}",
+                            session = state,
+                            palette = palette,
                         ) { i ->
                             state.select(platform, group, group.tags[i])
                         }
@@ -181,7 +191,13 @@ internal fun collectionBlocks(
                 }
                 Spacer(Modifier.height(8.dp))
             }
-            if (cards == null) item { LoadStatus(listFailed, palette) { retry++ } }
+            if (cards == null) {
+                item {
+                    // 切分类加载态渲染等高 3 行卡片骨架，彻底防止列表高度塌缩跳回上方。
+                    if (listFailed) LoadStatus(true, palette) { retry++ }
+                    else CollectionGridSkeleton(palette, itemCount = 9)
+                }
+            }
             else if (cards.isEmpty()) item { EmptyDiscoverCard(sm.noPlaylists, palette) }
             else item { CollectionGrid(cards, palette, onOpen = ::open) }
         }
@@ -245,8 +261,30 @@ private fun EmptyDiscoverCard(message: String, palette: Palette) {
 }
 
 @Composable
-private fun CategoryStrip(names: List<String>, selected: Int, palette: Palette, select: (Int) -> Unit) {
+private fun CategoryStrip(
+    names: List<String>,
+    selected: Int,
+    scrollKey: String,
+    session: DiscoverSession,
+    palette: Palette,
+    select: (Int) -> Unit,
+) {
+    val saved = remember(scrollKey) { session.categoryScroll(scrollKey) }
+    val rowState = rememberLazyListState(saved.first, saved.second)
+    DisposableEffect(scrollKey, rowState) {
+        onDispose {
+            session.saveCategoryScroll(scrollKey, rowState.firstVisibleItemIndex, rowState.firstVisibleItemScrollOffset)
+        }
+    }
+    LaunchedEffect(selected, names.size) {
+        if (selected !in names.indices) return@LaunchedEffect
+        val visible = rowState.layoutInfo.visibleItemsInfo.any { it.index == selected }
+        if (!visible) {
+            rowState.animateScrollToItem((selected - 1).coerceAtLeast(0))
+        }
+    }
     LazyRow(
+        state = rowState,
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -542,6 +580,7 @@ internal fun CollectionDetail(
                 }
                 item {
                     when {
+                        loading && tracks.isEmpty() -> TrackListSkeleton(palette = palette, count = 8)
                         loading || failed -> LoadStatus(!loading && failed, palette) {
                             if (!loading) {
                                 loading = true

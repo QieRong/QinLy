@@ -111,6 +111,7 @@ internal object DownloadMediaImporter {
     suspend fun probeRemoteFile(
         initialUrl: String,
         userAgent: String,
+        dnsResolver: (String) -> Array<java.net.InetAddress> = java.net.InetAddress::getAllByName,
         open: (URL) -> URLConnection,
     ): Downloader.FileDetails? {
         val coroutine = currentCoroutineContext()
@@ -121,7 +122,7 @@ internal object DownloadMediaImporter {
             var status = -1
             for (hop in 0..DownloadTransfer.MAX_REDIRECT_HOPS) {
                 coroutine.ensureActive()
-                if (QinlyHttp.validateUrl(currentUrl, allowHttp = true, allowPrivateHosts = false) != null) return null
+                if (QinlyHttp.validateAndResolveUrl(currentUrl, dnsResolver = dnsResolver) != null) return null
                 val parsed = URL(currentUrl)
                 val req = (open(parsed) as? HttpURLConnection)?.apply {
                     connectTimeout = 4_000
@@ -131,6 +132,7 @@ internal object DownloadMediaImporter {
                     setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Range", "bytes=0-${FILE_PROBE_BYTES - 1}")
                 } ?: return null
+                connection = req
                 val code = req.responseCode
                 if (code in 300..399) {
                     val loc = req.getHeaderField("Location")?.trim().orEmpty()

@@ -64,7 +64,7 @@ internal object LinkedFolderScanner {
         return "saf:$hex"
     }
 
-    /** 将 treeUri 解码为人类可读路径，如 `Download / 网易云音乐`。 */
+    /** 将 treeUri 解码为人类可读路径，如 `Download / Music`。 */
     internal fun folderDisplayName(treeUriString: String): String {
         val decoded = runCatching { Uri.decode(treeUriString) }.getOrDefault(treeUriString)
         val afterTree = decoded.substringAfter("/tree/", decoded)

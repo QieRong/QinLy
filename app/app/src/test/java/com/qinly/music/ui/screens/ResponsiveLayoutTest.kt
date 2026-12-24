@@ -1,6 +1,7 @@
 package com.qinly.music.ui.screens
 
 import com.qinly.music.i18n.AppLanguage
+import com.qinly.music.i18n.listeningStats
 import com.qinly.music.ui.components.VersionHistoryData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,6 +122,40 @@ class ResponsiveLayoutTest {
                         assertTrue(btn.leftMinPx >= leftPx + dp(28))
                         assertTrue(btn.rightMinPx >= rightPx + dp(28))
                     }
+
+                    // 3. 听歌回顾三区间分段器（本月 / 近 90 天 / 累计）
+                    val ls = s.listeningStats
+                    val rangePxs = listOf(ls.rangeMonth, ls.range90Days, ls.rangeAll).map { approxTextPx(it, scale) }
+                    val rangeSeg = computeSegmentedLayout(
+                        textWidthsPx = rangePxs,
+                        maxWidthPx = dp((widthDp - 40).coerceAtLeast(160)),
+                        checkPx = dp(20),
+                        gapPx = dp(4),
+                        minTouchPx = dp(48),
+                        regularPaddingPx = dp(16),
+                        compactPaddingPx = dp(6),
+                    )
+                    if (!rangeSeg.stacked) {
+                        val pad = if (rangeSeg.compact) dp(6) else dp(16)
+                        rangeSeg.itemWidthsPx.forEachIndexed { idx, w ->
+                            assertTrue(w >= dp(48))
+                            assertTrue(w >= rangePxs[idx] + 2 + dp(20) + pad)
+                        }
+                    }
+
+                    // 4. 新建歌单弹窗双按钮（取消 / 创建）
+                    val nameDialogInnerDp = minOf(widthDp - 32, 420) - 40
+                    val nameBtn = computeAgreementButtonsLayout(
+                        leftTextPx = approxTextPx(s.cancel, scale),
+                        rightTextPx = approxTextPx(s.createPlaylist, scale),
+                        maxWidthPx = dp(nameDialogInnerDp.coerceAtLeast(140)),
+                        horizontalPaddingPx = dp(24),
+                        gapPx = dp(10),
+                        minButtonPx = dp(64),
+                    )
+                    if (!nameBtn.stacked) {
+                        assertTrue(nameBtn.leftMinPx + nameBtn.rightMinPx + dp(10) <= dp(nameDialogInnerDp.coerceAtLeast(140)))
+                    }
                 }
             }
         }
@@ -133,8 +168,10 @@ class ResponsiveLayoutTest {
             assertTrue(s.systemTheme.isNotBlank() && s.lightTheme.isNotBlank() && s.darkTheme.isNotBlank())
             assertTrue(s.agreementDecline.isNotBlank() && s.agreementContinue.isNotBlank())
             val notes = VersionHistoryData.notesFor(lang.code)
-            assertEquals("v0.6.1", notes.first().version)
-            assertTrue(notes.any { it.version == "v0.6.0" })
+            assertEquals("v0.7.0.1", notes.first().version)
+            assertTrue(notes.any { it.version == "v0.6.1.0" })
+            assertTrue(notes.any { it.version == "v0.6.0.0" })
+            assertTrue(notes.all { Regex("""^v\d+\.\d+\.\d+\.\d+$""").matches(it.version) })
             assertTrue(notes.first().highlights.size >= 2)
             for (note in notes) {
                 for (line in note.highlights) {

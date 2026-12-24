@@ -14,7 +14,7 @@ internal object SearchRanking {
         Regex("""(?i)(?<![a-z])(?:dj(?![a-z])|dj[a-z0-9\u4e00-\u9fa5]{1,16}(?=\s*版)|remix|bootleg|edit|mix|mash[ -]?(?:up|boot))(?![a-z])|[(（【\[]\s*(?i)dj|混音|串烧"""),
         Regex("""(?i)(?<![a-z])live(?![a-z])|现场|演唱会"""),
         Regex("""(?i)(?<![a-z])cover(?![a-z])|翻唱|翻自|女声|男声|童声"""),
-        Regex("""(?i)(?<![a-z])instrumental(?![a-z])|翻奏|伴奏|纯音乐|钢琴"""),
+        Regex("""(?i)(?<![a-z])(?:instrumental|karaoke|ktv)(?![a-z])|翻奏|伴奏|纯音乐|钢琴"""),
         Regex("""(?i)\d+(?:\.\d+)?\s*[x×]|倍速|慢放|加速"""),
         Regex("""铃声|片段|抖音|助眠|冥想|氛围"""),
         Regex("""重录|重生版"""),

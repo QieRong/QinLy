@@ -55,7 +55,6 @@ import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.MusicSourcePrefs
 import com.qinly.music.data.Track
 import com.qinly.music.i18n.LocalStrings
-import com.qinly.music.i18n.catalogSourceLabel
 import com.qinly.music.i18n.downloadCenter
 import com.qinly.music.i18n.sourceManage
 import com.qinly.music.i18n.wbUi
@@ -70,7 +69,7 @@ import com.qinly.music.ui.components.BatchSelectionTopBar
 import com.qinly.music.ui.components.Hairline
 import com.qinly.music.ui.components.IconAction
 import com.qinly.music.ui.components.ScrollableList
-import com.qinly.music.ui.components.SearchSourceTabs
+import com.qinly.music.ui.components.SearchWithSource
 import com.qinly.music.ui.components.TrackRow
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
@@ -120,8 +119,12 @@ fun SearchScreen(
     val focusManager = LocalFocusManager.current
     val sources by remember(context) { MusicSourcePrefs.observe(context) }.collectAsState()
     val activeSource = sources.selected
+    val discoverPlatform = activeSource?.platformCode
     val discovery = session.discover
-    val browsePosition = rememberLazyListState()
+    val browsePosition = key(discoverPlatform) {
+        val saved = discovery.browseScroll(discoverPlatform)
+        rememberLazyListState(saved.first, saved.second)
+    }
     var query by rememberSaveable { mutableStateOf("") }
     val resultQuery = query.trim()
     val response = session.results.page(activeSource, resultQuery)
@@ -245,7 +248,6 @@ fun SearchScreen(
         }
     }
 
-    val discoverPlatform = activeSource?.platformCode
     val collection = discovery.opened
     val showingCollection = collection != null && discoverPlatform == collection.platform && resultQuery.isEmpty()
     if (showingCollection) {
@@ -322,35 +324,30 @@ fun SearchScreen(
             }
 
             if (!selecting) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    placeholder = { Text(s.searchHint, color = palette.onBackgroundMuted) },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.extraLarge,
-                    leadingIcon = {
-                        Icon(Lucide.Search, contentDescription = null, tint = palette.onBackgroundMuted, modifier = Modifier.size(24.dp))
-                    },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconAction(Lucide.X, palette, s.clearSearch, onClick = { query = "" })
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { dismissSearchInput() }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = palette.onBackground, unfocusedTextColor = palette.onBackground,
-                        focusedBorderColor = palette.accent, unfocusedBorderColor = palette.divider,
-                        cursorColor = palette.accent,
-                    ),
-                )
-
-                SearchSourceTabs(sources, palette, enabled = pageActive) { id ->
-                    dismissSearchInput()
-                    MusicSourcePrefs.select(context, id)
+                SearchWithSource(sources, palette, pageActive, { dismissSearchInput() }, onOpenSources) { fieldModifier ->
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = fieldModifier,
+                        placeholder = { Text(s.searchHint, color = palette.onBackgroundMuted) },
+                        singleLine = true,
+                        shape = MaterialTheme.shapes.extraLarge,
+                        leadingIcon = {
+                            Icon(Lucide.Search, contentDescription = null, tint = palette.onBackgroundMuted, modifier = Modifier.size(24.dp))
+                        },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconAction(Lucide.X, palette, s.clearSearch, onClick = { query = "" })
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { dismissSearchInput() }),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = palette.onBackground, unfocusedTextColor = palette.onBackground,
+                            focusedBorderColor = palette.accent, unfocusedBorderColor = palette.divider,
+                            cursorColor = palette.accent,
+                        ),
+                    )
                 }
             }
 
@@ -476,14 +473,6 @@ fun SearchScreen(
                                 else TextButton(onClick = { appendFailed = false }) { Text(s.retry, color = palette.accent) }
                             }
                         }
-                    }
-                    if (sources.activeSearchSources.size <= 1) item {
-                        Text(
-                            text = s.catalogSourceLabel(activeSource),
-                            modifier = Modifier.padding(16.dp),
-                            style = AppTypography.bodySmall,
-                            color = palette.onBackgroundMuted,
-                        )
                     }
                     item { Spacer(Modifier.height(12.dp)) }
                 }

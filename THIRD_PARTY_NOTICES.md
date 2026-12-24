@@ -11,7 +11,7 @@
 | [OpenCC](https://github.com/BYVoid/OpenCC/tree/ver.1.1.9) | 1.1.9 词典（`TSCharacters.txt`、`TSPhrases.txt`） | Apache License 2.0 | 歌词繁简显示转换，原始许可文本随包内置于 `app/app/src/main/assets/opencc/LICENSE` |
 | [JUnit 4](https://junit.org/junit4/) | 4.13.2（仅测试依赖，不打入安装包） | Eclipse Public License 1.0 | JVM 单元测试框架 |
 
-## 外部公开数据接口与用户自定义音源声明
+## 外部公开服务与自定义数据源声明
 
-- 联网歌词默认支持公开社区服务 [LRCLIB](https://lrclib.net)（可在应用设置中随时关闭或清除缓存）。
-- 本公开仓库与安装包不内置、不分发任何第三方外部解析脚本或受版权保护的音频内容；内置匿名默认通道初始全部关闭，所有外部音源均由用户通过 [青律音源配置 v1](docs/specs/qinly-source-v1.md) 或自备合规脚本自行导入并承担相应合规责任。
+- 联网歌词支持开放社区服务 [LRCLIB](https://lrclib.net)，自动封面元数据补全支持官方公开 iTunes Search API（二者均可在应用设置中随时关闭或清除缓存）。
+- 本开源仓库不包含任何商业音乐平台接口、私有抓包逻辑或第三方预置解析脚本。用户如需接入自有或合法授权的数据服务，可通过 [青律音源配置 v1](docs/specs/qinly-source-v1.md) 自行导入，并自行承担对应服务的合规与版权责任。

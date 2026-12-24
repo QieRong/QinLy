@@ -256,6 +256,11 @@ internal object AudioContainerProbe {
                 matchedFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).takeIf { it > 0 }
             } else null
             val bitrateBps = readBitrateBps(file, matchedContainer, matchedFormat, measuredMs)
+            // 低码率只触发交叉核验，不能单独否决正常短曲。缺少预期时长时比较两个独立读数。
+            if (expectedMs <= 0L && durationMs > 0L && isLowAverageBitrate(file.length(), measuredMs)) {
+                val other = readDurationFromRetriever(file)
+                if (other != null && other > 0L && !LocalTrackMatcher.isSameDuration(measuredMs, other)) return null
+            }
             VerifiedAudio(
                 container = matchedContainer,
                 durationMs = measuredMs,
@@ -281,6 +286,9 @@ internal object AudioContainerProbe {
             runCatching { retriever.release() }
         }
     }
+
+    internal fun isLowAverageBitrate(bytes: Long, durationMs: Long): Boolean =
+        bytes > 0 && durationMs > 0 && bytes.toDouble() * 8_000 / durationMs < 48_000
 
     private fun readBitrateBps(
         file: File,

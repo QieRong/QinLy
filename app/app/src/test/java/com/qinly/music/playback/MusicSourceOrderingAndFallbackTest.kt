@@ -21,62 +21,40 @@ class MusicSourceOrderingAndFallbackTest {
     }
 
     @Test
-    fun externalSourceDoesNotUnlockExtraBuiltinsAndDefaultChannelsCanBeToggledOff() {
+    fun externalSourceDoesNotUnlockBuiltinChannelsInPublicBuild() {
         val lx = LxSourceEntry(
             id = "lx_1",
             name = "TestLx",
             platforms = listOf("kw", "wy", "tx", "kg", "mg"),
         )
         val selection = MusicSourceSelection(
-            enabledBuiltins = setOf(MusicSourceSelection.KUWO.id),
             lxSources = listOf(lx),
             activeLxSourceId = lx.id,
-            disabledUnlockedBuiltins = setOf(MusicSourceSelection.KUGOU.id),
         )
-        // 默认通道固定仅保留 A~D，不再因外部音源自动解锁 E/F
-        assertFalse(selection.visibleCatalogChannels.any { it.id == MusicSourceSelection.QQ.id })
-        assertFalse(selection.visibleCatalogChannels.any { it.id == MusicSourceSelection.MIGU.id })
-        assertFalse(selection.activeSearchSources.any { it.id == MusicSourceSelection.QQ.id })
-        assertFalse(selection.activeSearchSources.any { it.id == MusicSourceSelection.MIGU.id })
-        // 外部源支持的默认通道 C 被手动关闭后不再出现在搜索页，B 仍开启
-        assertTrue(selection.isChannelEnabled(MusicSourceSelection.NET_EASE))
-        assertFalse(selection.isChannelEnabled(MusicSourceSelection.KUGOU))
-        assertTrue(selection.activeSearchSources.any { it.id == MusicSourceSelection.NET_EASE.id })
-        assertFalse(selection.activeSearchSources.any { it.id == MusicSourceSelection.KUGOU.id })
+        assertTrue(selection.visibleCatalogChannels.isEmpty())
+        assertTrue(selection.activeSearchSources.isEmpty())
     }
 
     @Test
-    fun orderDownloadChannelsPrioritizesCurrentThenLxThenCustomThenBuiltins() {
-        val lx = LxSourceEntry(id = "lx_1", name = "LxOne", platforms = listOf("wy", "tx"))
-        val customV1 = MusicSourceConfig(
-            id = "my_v1", name = "MyV1", origin = "https://music.example.com",
+    fun orderDownloadChannelsPrioritizesCurrentCustomSourceFirst() {
+        val customA = MusicSourceConfig(
+            id = "my_v1_a", name = "MyV1A", origin = "https://music-a.example.com",
             searchPath = "/search", playPath = "/play", downloadPath = "/dl", recordingPath = null,
         )
-        val selection = MusicSourceSelection(
-            configs = listOf(customV1),
-            enabledBuiltins = setOf(MusicSourceSelection.KUWO.id, MusicSourceSelection.KUGOU.id),
-            lxSources = listOf(lx),
-            activeLxSourceId = lx.id,
+        val customB = MusicSourceConfig(
+            id = "my_v1_b", name = "MyV1B", origin = "https://music-b.example.com",
+            searchPath = "/search", playPath = "/play", downloadPath = "/dl", recordingPath = null,
         )
+        val selection = MusicSourceSelection(configs = listOf(customA, customB))
         val currentTrack = Track(
-            id = MusicSourceSelection.KUGOU.trackId("hash1")!!,
+            id = customB.trackId("track1")!!,
             title = "晴天", artist = "周杰伦", album = "叶惠美", duration = "4:29",
             durationMs = 269_000L, source = TrackSource.Imported, downloadable = true,
         )
         val choices = OnlineMusicSources.orderDownloadChannels(selection, currentTrack)
         val ids = choices.map { it.source.id }
-        assertEquals(MusicSourceSelection.KUGOU.id, ids.first())
+        assertEquals(listOf(customB.id, customA.id), ids)
         assertTrue(choices.first().isCurrentSource)
-        // 紧随其后是外部音源支持的默认通道 B(wy)，再是自定义 v1，最后是其余自带 A(kw)（不再解锁 E）
-        assertEquals(
-            listOf(
-                MusicSourceSelection.KUGOU.id,
-                MusicSourceSelection.NET_EASE.id,
-                customV1.id,
-                MusicSourceSelection.KUWO.id,
-            ),
-            ids,
-        )
     }
 
     @Test

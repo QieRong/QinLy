@@ -6,14 +6,21 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -21,6 +28,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -45,6 +53,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.replayGainUi
@@ -53,6 +63,7 @@ import com.qinly.music.playback.EqPreset
 import com.qinly.music.playback.EqualizerSettings
 import com.qinly.music.playback.ReplayGainMode
 import com.qinly.music.playback.ReplayGainResult
+import com.qinly.music.ui.adaptive.rememberWindowMetrics
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.Palette
@@ -89,22 +100,19 @@ internal fun EqualizerSheet(
         disabledInactiveTrackColor = palette.divider.copy(alpha = 0.5f),
     )
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.background,
-        contentColor = palette.onBackground,
-    ) {
+    val metrics = rememberWindowMetrics()
+    val body: @Composable (Boolean) -> Unit = { isBottomSheet ->
         Column(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(bottom = 28.dp),
+                .then(if (isBottomSheet) Modifier.navigationBarsPadding() else Modifier)
+                .padding(bottom = if (isBottomSheet) 24.dp else 16.dp),
         ) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(start = 16.dp, end = 8.dp, top = if (isBottomSheet) 6.dp else 12.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(s.soundEffects, style = AppTypography.displaySmall, color = palette.onBackground)
@@ -333,6 +341,42 @@ internal fun EqualizerSheet(
                 )
                 LineIcon(Lucide.ChevronRight, palette, tint = palette.onBackgroundMuted)
             }
+        }
+    }
+
+    if (metrics.useCenteredSheetDialog) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = 520.dp)
+                        .fillMaxWidth(0.92f)
+                        .heightIn(max = (maxHeight * 0.90f).coerceAtMost(660.dp)),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = palette.background,
+                    contentColor = palette.onBackground,
+                ) {
+                    body(false)
+                }
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = palette.background,
+            contentColor = palette.onBackground,
+        ) {
+            body(true)
         }
     }
 

@@ -14,6 +14,7 @@ import android.webkit.WebView
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.LxSourceEntry
 import com.qinly.music.data.LxSourceStore
+import com.qinly.music.data.PresetResolver
 import com.qinly.music.data.Track
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -29,8 +30,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -111,9 +110,9 @@ internal object LxJsEngine {
 
     private fun isCurrent(page: LxPage) = page.isCurrent(currentPage, generation.get())
 
-    internal fun initTimeoutMs(@Suppress("UNUSED_PARAMETER") id: String): Long = INIT_TIMEOUT_MS
+    internal fun initTimeoutMs(id: String): Long = INIT_TIMEOUT_MS
 
-    /** 构造标准 LX `musicInfo` 键值（纯 JVM 可测），覆盖酷我/网易云/QQ/酷狗/咪咕全部常见字段名。 */
+    /** 构造标准兼容脚本 `musicInfo` 键值（纯 JVM 可测），覆盖常见曲目标识字段名。 */
     internal fun buildMusicInfoFields(platform: String, remoteId: String, track: Track): Map<String, Any> {
         val sec = (track.durationMs / 1000L).coerceAtLeast(0L)
         val interval = if (sec > 0) "%02d:%02d".format(sec / 60, sec % 60) else track.duration
@@ -314,7 +313,9 @@ internal object LxJsEngine {
                 val info = JSONObject().put("type", tier).put("musicInfo", musicInfo)
                 val url = invokeAction(page, channel, "musicUrl", info)
                     ?.trim()
-                    ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                    ?.takeIf { candidate ->
+                        QinlyHttp.validateUrl(candidate, allowHttp = true, allowPrivateHosts = false) == null
+                    }
                 if (url != null) return url
             }
             return null
@@ -410,7 +411,7 @@ internal object LxJsEngine {
             if (!isCurrent(page)) return
             ioScope.launch {
                 if (!isCurrent(page)) return@launch
-                val response = executeHttp(page, reqId, url, optionsJson)
+                val response = LxHttpBridge.executeHttpJson(page, reqId, url, optionsJson, ::isCurrent)
                 val js = "window.__qinlyHttpDone && window.__qinlyHttpDone(${JSONObject.quote(reqId)}, ${JSONObject.quote(response)});"
                 mainHandler.post { if (isCurrent(page)) webView?.evaluateJavascript(js, null) }
             }
@@ -495,118 +496,10 @@ internal object LxJsEngine {
         }.getOrDefault("")
     }
 
-    private fun executeHttp(page: LxPage, reqId: String, rawUrl: String, optionsJson: String): String {
-        val result = JSONObject()
-        var conn: HttpURLConnection? = null
-        try {
-            val opts = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
-            val method = opts.optString("method", "GET").uppercase().ifBlank { "GET" }
-            val timeout = opts.optInt("timeout", 8000).coerceIn(1000, 15_000)
-            val parsedUrl = URL(rawUrl)
-            if (parsedUrl.protocol !in listOf("http", "https")) {
-                return result.put("error", "Unsupported protocol").toString()
-            }
-            val connection = (parsedUrl.openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = timeout
-                readTimeout = timeout
-                instanceFollowRedirects = when (val fm = opts.opt("follow_max")) {
-                    is Boolean -> fm
-                    is Number -> fm.toInt() > 0
-                    else -> true
-                }
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
-            }
-            conn = connection
-            page.activeHttp[reqId] = connection
-            if (!isCurrent(page)) return result.put("error", "released").toString()
+    /** 兼容既有测试委托，实际实现已拆至 [LxHttpBridge]。 */
+    internal fun sanitizeHeaderName(raw: String): String = LxHttpBridge.sanitizeHeaderName(raw)
 
-            opts.optJSONObject("headers")?.let { hdr ->
-                val keys = hdr.keys()
-                while (keys.hasNext()) {
-                    val rawKey = keys.next()
-                    val k = sanitizeHeaderName(rawKey)
-                    val v = sanitizeHeaderValue(hdr.optString(rawKey))
-                    if (k.isNotEmpty() && v.isNotEmpty()) connection.setRequestProperty(k, v)
-                }
-            }
-
-            val payloadBytes: ByteArray? = when {
-                !opts.isNull("body") -> {
-                    val b = opts.opt("body")
-                    val text = if (b is JSONObject || b is JSONArray) {
-                        if (connection.getRequestProperty("Content-Type") == null) {
-                            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                        }
-                        b.toString()
-                    } else b?.toString().orEmpty()
-                    text.toByteArray(Charsets.UTF_8)
-                }
-                opts.optJSONObject("form") != null -> {
-                    val f = opts.optJSONObject("form")!!
-                    if (connection.getRequestProperty("Content-Type") == null) {
-                        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                    }
-                    val pairs = mutableListOf<String>()
-                    val keys = f.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        pairs.add("${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(f.optString(k), "UTF-8")}")
-                    }
-                    pairs.joinToString("&").toByteArray(Charsets.UTF_8)
-                }
-                else -> null
-            }
-
-            if (payloadBytes != null && method in listOf("POST", "PUT", "PATCH")) {
-                connection.doOutput = true
-                connection.outputStream.use { it.write(payloadBytes) }
-            }
-
-            val code = connection.responseCode
-            val stream = if (code in 200..399) connection.inputStream else (connection.errorStream ?: connection.inputStream)
-            val bodyBytes = if (method == "HEAD" || stream == null) ByteArray(0) else stream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > MAX_HTTP_BYTES) break
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-            val respHeaders = JSONObject()
-            connection.headerFields?.forEach { (k, v) ->
-                if (!k.isNullOrBlank() && !v.isNullOrEmpty()) {
-                    respHeaders.put(k.lowercase(), v.joinToString(", "))
-                }
-            }
-            result.put("statusCode", code)
-            result.put("statusMessage", connection.responseMessage.orEmpty())
-            result.put("headers", respHeaders)
-            result.put("raw", String(bodyBytes, Charsets.UTF_8))
-        } catch (e: Exception) {
-            result.put("error", e.message ?: e.javaClass.simpleName)
-        } finally {
-            if (conn != null) page.activeHttp.remove(reqId, conn)
-            conn?.disconnect()
-        }
-        return result.toString()
-    }
-
-    /** 过滤第三方脚本请求头中的非 ASCII / 控制字符，避免 Android HttpURLConnection 抛非法 Header 异常。 */
-    internal fun sanitizeHeaderName(raw: String): String = buildString(raw.length) {
-        for (ch in raw.trim()) {
-            if (ch.code in 0x21..0x7E && ch != ':') append(ch)
-        }
-    }
-
-    internal fun sanitizeHeaderValue(raw: String): String = buildString(raw.length) {
-        for (ch in raw) {
-            if (ch == '\t' || ch.code in 0x20..0x7E) append(ch)
-        }
-    }.trim()
+    internal fun sanitizeHeaderValue(raw: String): String = LxHttpBridge.sanitizeHeaderValue(raw)
 
     private fun md5Hex(text: String): String =
         MessageDigest.getInstance("MD5").digest(text.toByteArray(Charsets.UTF_8))

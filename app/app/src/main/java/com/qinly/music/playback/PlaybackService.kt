@@ -29,6 +29,7 @@ import com.qinly.music.MainActivity
 import com.qinly.music.R
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.i18n.AppLanguage
+import com.qinly.music.qinlyContainer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,6 +49,16 @@ class PlaybackService : MediaSessionService() {
     @Volatile private var lyricTickerOverlay: String? = null
     private val metadataListeners = mutableSetOf<Player.Listener>()
     private var lyricsTracker: BackgroundLyricsTracker? = null
+    private var listeningTracker: ListeningSessionTracker? = null
+    private val listeningEvents = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) listeningTracker?.finishPass()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) listeningTracker?.finishPass()
+        }
+    }
     private val favoriteCommands = Mutex()
     private val languageListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "lang") session.setCustomLayout(buildCustomButtons())
@@ -170,11 +181,15 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
-        // 启动独立后台歌词追踪器与桌面单行歌词悬浮窗，确保退至桌面/锁屏仍持续实时更新。
+        // 启动独立后台歌词追踪器、本机听歌统计追踪器与桌面单行歌词悬浮窗，确保退至桌面/锁屏仍持续实时更新。
         val tracker = BackgroundLyricsTracker(this, serviceScope).also {
             lyricsTracker = it
             it.start()
         }
+        listeningTracker = qinlyContainer().listeningSessionTracker.also {
+            it.start(serviceScope, PlaybackController.state, PlaybackController.position)
+        }
+        session.player.addListener(listeningEvents)
         DesktopLyricsOverlay.attach(this)
 
         serviceScope.launch {
@@ -272,6 +287,9 @@ class PlaybackService : MediaSessionService() {
         AppPrefs.unifiedPrefs(this).unregisterOnSharedPreferenceChangeListener(languageListener)
         lyricsTracker?.stop()
         lyricsTracker = null
+        session.player.removeListener(listeningEvents)
+        listeningTracker?.stopAndFlush()
+        listeningTracker = null
         DesktopLyricsOverlay.detach()
         serviceScope.cancel()
         PlaybackController.persist()

@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLConnection
@@ -88,8 +89,9 @@ internal object DownloadTransfer {
         maxBytes: Long = DEFAULT_MAX_FILE_BYTES,
         maxDurationMs: Long = DEFAULT_MAX_DURATION_MS,
         maxRedirects: Int = MAX_REDIRECT_HOPS,
-        // 生产路径无论是否传入自定义连接工厂（如 Wi-Fi 绑定），默认均强制拦截私网及环回地址。
+        // 生产路径无论是否传入自定义连接工厂（如 Wi-Fi 绑定），默认均强制拦截私网及环回地址与建连前 DNS 解析私网 IP。
         allowPrivateHosts: Boolean = false,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
         clockMs: () -> Long = System::currentTimeMillis,
     ): TransferResult {
         val coroutine = currentCoroutineContext()
@@ -116,6 +118,15 @@ internal object DownloadTransfer {
             }
             if (!networkAllowed()) return TransferResult(ok = false, failure = TransferFailure.WifiRequired)
             val parsed = URL(currentUrl)
+            val dnsErr = QinlyHttp.resolveAndValidateHost(
+                host = parsed.host,
+                allowPrivateHosts = allowPrivateHosts,
+                dnsResolver = dnsResolver,
+            )
+            if (dnsErr != null) {
+                val failure = if (dnsErr == HttpErrorKind.Network) TransferFailure.Network else TransferFailure.InvalidRedirect
+                return TransferResult(ok = false, failure = failure, writtenBytes = part.length())
+            }
             val conn = try {
                 (open(parsed) as HttpURLConnection).apply {
                     connectTimeout = 15_000
@@ -222,6 +233,7 @@ internal object DownloadTransfer {
                     maxBytes = maxBytes,
                     maxDurationMs = maxDurationMs,
                     allowPrivateHosts = allowPrivateHosts,
+                    dnsResolver = dnsResolver,
                     clockMs = clockMs,
                 )
             }

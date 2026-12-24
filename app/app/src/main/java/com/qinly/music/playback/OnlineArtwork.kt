@@ -26,9 +26,8 @@ import java.text.Normalizer
 import java.util.Locale
 
 /**
- * 本地缺失封面的全球多语种自动联网补图（iTunes 多地区 / 网易云 / 酷狗，全 HTTPS）。
- * 覆盖中/日/韩/英/法/西/德/意/葡/俄/泰/越/阿/印地等常见语种；
- * 命中后落盘至 App cacheDir/artwork-cache/，不修改用户原音频文件。
+ * 本地缺失封面的全球多语种自动联网补图（官方公开 iTunes Search API，全 HTTPS）。
+ * 覆盖常见多语种；命中后落盘至 App cacheDir/artwork-cache/，不修改用户原音频文件。
  */
 internal object OnlineArtwork {
     private const val CACHE_DIR = "artwork-cache"
@@ -57,6 +56,14 @@ internal object OnlineArtwork {
         """[ăđơưĂĐƠƯạảặắằẳẵấầẩẫậẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỷỹỵẠẢẶẮẰẲẴẤẦẨẪẬẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỶỸỴ]""",
     )
     private val whitespace = Regex("""\s+""")
+    private val cjkRuns = Regex("""[\p{IsHan}\p{IsHiragana}\p{IsKatakana}\p{IsHangul}]+""")
+    private val latinRuns = Regex("""[a-z0-9][a-z0-9.\-_']*(?:\s+[a-z0-9.\-_']+)*""")
+
+    /** 可注入繁→简归一函数：运行期由 OpenCC 词库预热绑定，纯 JVM 单测可直接注入真词库校验。 */
+    @Volatile
+    internal var simplifiedConverter: (String) -> String = { it }
+    @Volatile
+    private var converterWarmed = false
 
     internal enum class TrackScript { Chinese, Japanese, Korean, Global }
 
@@ -177,11 +184,11 @@ internal object OnlineArtwork {
             .replace(whitespace, " ")
 
     /**
-     * 全球多语种比对折叠：剥离法/西/德/葡/意/越等拉丁变音符并统一 ß/ø/æ/œ/đ/ł/ё，
+     * 全球多语种比对折叠：先经繁→简归一，再剥离法/西/德/葡/意/越等拉丁变音符并统一 ß/ø/æ/œ/đ/ł/ё，
      * 同时保留日文假名浊音/半浊音（U+3099/U+309A），避免把「が」误等同为「か」。
      */
     internal fun foldForMatch(value: String): String {
-        val base = normalize(value)
+        val base = simplifiedConverter(normalize(value))
             .replace("ß", "ss")
             .replace("ø", "o")
             .replace("æ", "ae")
@@ -203,11 +210,51 @@ internal object OnlineArtwork {
 
     internal fun baseTitle(value: String): String = foldForMatch(stripNonVariantBrackets(value))
 
-    internal fun artistSet(value: String): Set<String> =
-        value.split(artistSplit)
-            .map { foldForMatch(stripNonVariantBrackets(it)) }
-            .filter { it.isNotEmpty() && it !in unknownMeta }
-            .toSet()
+    /**
+     * 多语种歌手名拆解：
+     * 兼容中英混写与英文艺名+空格+中文艺名（如 `G.E.M. 邓紫棋` / `G.E.M.鄧紫棋`），
+     * 仅在同时出现拉丁与 CJK 字符时提取双脚本别名，避免误拆纯英文歌手的姓与名。
+     */
+    internal fun artistSet(value: String): Set<String> {
+        val result = linkedSetOf<String>()
+        for (rawPart in value.split(artistSplit)) {
+            val folded = foldForMatch(stripNonVariantBrackets(rawPart)).trim()
+            if (folded.isEmpty() || folded in unknownMeta) continue
+            result.add(folded)
+            val compact = folded.replace(" ", "")
+            if (compact.length >= 2 && compact != folded && compact !in unknownMeta) {
+                result.add(compact)
+            }
+            val cjkParts = cjkRuns.findAll(folded).map { it.value.trim() }.filter { it.length >= 2 }.toList()
+            val latinParts = latinRuns.findAll(folded).map { it.value.trim() }.filter { it.length >= 2 }.toList()
+            if (cjkParts.isNotEmpty() && latinParts.isNotEmpty()) {
+                cjkParts.forEach { if (it !in unknownMeta) result.add(it) }
+                val mergedCjk = cjkParts.joinToString("")
+                if (mergedCjk.length >= 2 && mergedCjk !in unknownMeta) result.add(mergedCjk)
+                latinParts.forEach { lat ->
+                    if (lat !in unknownMeta) result.add(lat)
+                    val noDots = lat.replace(".", "").replace(" ", "")
+                    if (noDots.length >= 2 && noDots !in unknownMeta) result.add(noDots)
+                }
+            }
+        }
+        return result
+    }
+
+    /** 提取去前缀主歌手用于主查询未命中时的降级重试（如 `G.E.M. 邓紫棋` → `邓紫棋`）。 */
+    internal fun fallbackPrimaryArtist(rawArtist: String): String? {
+        val first = rawArtist.split(artistSplit).firstOrNull()?.let(::stripNonVariantBrackets)?.trim().orEmpty()
+        if (first.isEmpty()) return null
+        val folded = foldForMatch(first)
+        val cjk = cjkRuns.findAll(folded).map { it.value }.joinToString("")
+        val hasLatin = latinRuns.containsMatchIn(folded)
+        val candidate = when {
+            cjk.length >= 2 && hasLatin -> cjk
+            first != rawArtist.trim() -> first
+            else -> return null
+        }
+        return candidate.takeIf { it.isNotEmpty() && !it.equals(rawArtist.trim(), ignoreCase = true) }
+    }
 
     /** 多语种标题比对：支持变音符折叠、去非版本括号译名及「主标题 - 外文副标题」形式匹配。 */
     internal fun titlesMatch(queryTitle: String, candidateTitle: String): Boolean {
@@ -232,13 +279,12 @@ internal object OnlineArtwork {
         }
     }
 
-    /** 将酷狗 / iTunes / 网易云返回的缩略图地址统一升级为 HTTPS 高清方图。 */
+    /** 将公开缩略图地址统一升级为 HTTPS 高清方图。 */
     internal fun upgradeImageUrl(raw: String): String {
         val https = raw.trim().replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
         return when {
             https.contains("{size}") -> https.replace("{size}", "400")
             https.contains("mzstatic.com") -> https.replace(Regex("/\\d+x\\d+bb\\.(jpg|png)$"), "/600x600bb.$1")
-            https.contains("music.126.net") && !https.contains("param=") -> "$https?param=640y640"
             else -> https
         }
     }
@@ -299,6 +345,12 @@ internal object OnlineArtwork {
 
     /** 获取或联网匹配曲目高清封面字节并落盘缓存。快速滚动时同类 key 合并去重并限并发 2。 */
     suspend fun fetchOrLoad(context: Context, track: Track, manual: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
+        if (!converterWarmed) {
+            runCatching { LyricDisplay.matchNormalizer(context) }.getOrNull()?.let { normalizer ->
+                simplifiedConverter = normalizer
+                converterWarmed = true
+            }
+        }
         val q = parseQuery(track.title, track.artist, track.album) ?: return@withContext null
         val key = cacheKey(q.title, q.artist, q.album)
         val file = cacheFile(context, key)
@@ -317,36 +369,25 @@ internal object OnlineArtwork {
                 return@withLock null
             }
             var reachedAnyNetwork = false
-            val script = detectScript(q.title, q.artist, q.album)
             val country = preferredItunesCountry(q.title, q.artist, q.album)
             val bytes = slots.withPermit {
                 if (AppPrefs.offlineOnly(context)) return@withLock null
                 if (!manual && !MatchCache.autoArtwork(context)) return@withLock null
-                // 华语走酷狗→网易云→iTunes；日/韩/欧美/全球其他语种优先 iTunes(地区店→全球店)→网易云→酷狗
-                val providers: List<suspend () -> String?> = if (script == TrackScript.Chinese) {
-                    listOf(
-                        { kugouArtworkUrl(q) { reachedAnyNetwork = true } },
-                        { neteaseArtworkUrl(q) { reachedAnyNetwork = true } },
-                        { itunesArtworkUrl(q, country) { reachedAnyNetwork = true } },
-                    )
+                suspend fun tryProviders(searchQuery: ParsedQuery, scoreAgainst: ParsedQuery): ByteArray? {
+                    val url = runCatching {
+                        itunesArtworkUrl(searchQuery, scoreAgainst, country) { reachedAnyNetwork = true }
+                    }.getOrNull() ?: return null
+                    return runCatching { downloadImage(url) }.getOrNull()
+                }
+                val primaryHit = tryProviders(q, q)
+                if (primaryHit != null) {
+                    primaryHit
                 } else {
-                    listOf(
-                        { itunesArtworkUrl(q, country) { reachedAnyNetwork = true } },
-                        { neteaseArtworkUrl(q) { reachedAnyNetwork = true } },
-                        { kugouArtworkUrl(q) { reachedAnyNetwork = true } },
-                    )
+                    val fallbackArtist = fallbackPrimaryArtist(q.artist)
+                    if (fallbackArtist != null) {
+                        tryProviders(q.copy(artist = fallbackArtist), q)
+                    } else null
                 }
-                var fetched: ByteArray? = null
-                for (provider in providers) {
-                    currentCoroutineContext().ensureActive()
-                    val url = runCatching { provider() }.getOrNull() ?: continue
-                    val data = runCatching { downloadImage(url) }.getOrNull()
-                    if (data != null) {
-                        fetched = data
-                        break
-                    }
-                }
-                fetched
             }
             if (bytes != null) {
                 runCatching {
@@ -368,61 +409,8 @@ internal object OnlineArtwork {
         }
     }
 
-    private fun kugouArtworkUrl(q: ParsedQuery, onNetwork: () -> Unit): String? {
-        val keyword = Uri.encode(if (q.artist.isEmpty()) q.searchTitle else "${q.searchTitle} ${q.artist}")
-        val url = "https://songsearch.kugou.com/song_search_v2?keyword=$keyword&page=1&pagesize=5&platform=WebFilter"
-        val body = httpGetText(url, onNetwork) ?: return null
-        val list = runCatching { JSONObject(body).optJSONObject("data")?.optJSONArray("lists") }.getOrNull() ?: return null
-        return bestUrl(q, List(list.length()) { idx ->
-            val item = list.optJSONObject(idx) ?: return@List null
-            val img = item.optString("Image").trim()
-            if (img.isEmpty()) return@List null
-            ArtworkCandidate(
-                title = item.optString("SongName").ifBlank { item.optString("FileName") },
-                artist = item.optString("SingerName"),
-                album = item.optString("AlbumName"),
-                imageUrl = upgradeImageUrl(img),
-            )
-        }.filterNotNull())
-    }
-
-    private fun neteaseArtworkUrl(q: ParsedQuery, onNetwork: () -> Unit): String? {
-        val keyword = Uri.encode(if (q.artist.isEmpty()) q.searchTitle else "${q.searchTitle} ${q.artist}")
-        val body = httpGetText("https://music.163.com/api/search/get?s=$keyword&type=1&limit=5", onNetwork) ?: return null
-        val songs = runCatching { JSONObject(body).optJSONObject("result")?.optJSONArray("songs") }.getOrNull() ?: return null
-        var bestId = 0L
-        var bestScore = -1
-        for (i in 0 until songs.length()) {
-            val song = songs.optJSONObject(i) ?: continue
-            val id = song.optLong("id", 0L)
-            if (id <= 0L) continue
-            val singers = song.optJSONArray("artists")
-            val artistName = (0 until (singers?.length() ?: 0))
-                .mapNotNull { singers?.optJSONObject(it)?.optString("name")?.trim()?.takeIf(String::isNotEmpty) }
-                .joinToString(" / ")
-            val cand = ArtworkCandidate(
-                title = song.optString("name"),
-                artist = artistName,
-                album = song.optJSONObject("album")?.optString("name").orEmpty(),
-                imageUrl = "",
-            )
-            val s = scoreCandidate(q.title, q.artist, q.album, cand)
-            if (s > bestScore) {
-                bestScore = s
-                bestId = id
-            }
-        }
-        if (bestId <= 0L) return null
-        // 网易云搜索不返回 picUrl，需用详情接口取高清封面直链。
-        val detail = httpGetText("https://music.163.com/api/song/detail/?id=$bestId&ids=[$bestId]", onNetwork) ?: return null
-        val pic = runCatching {
-            JSONObject(detail).optJSONArray("songs")?.optJSONObject(0)?.optJSONObject("album")?.optString("picUrl")
-        }.getOrNull().orEmpty()
-        return pic.takeIf { it.isNotBlank() }?.let(::upgradeImageUrl)
-    }
-
-    private fun itunesArtworkUrl(q: ParsedQuery, country: String, onNetwork: () -> Unit): String? {
-        val term = Uri.encode(if (q.artist.isEmpty()) q.searchTitle else "${q.searchTitle} ${q.artist}")
+    private fun itunesArtworkUrl(searchQuery: ParsedQuery, scoreAgainst: ParsedQuery, country: String, onNetwork: () -> Unit): String? {
+        val term = Uri.encode(if (searchQuery.artist.isEmpty()) searchQuery.searchTitle else "${searchQuery.searchTitle} ${searchQuery.artist}")
         val countries = if (country == "us") listOf("us") else listOf(country, "us")
         for (store in countries) {
             val body = httpGetText(
@@ -430,7 +418,7 @@ internal object OnlineArtwork {
                 onNetwork,
             ) ?: continue
             val results = runCatching { JSONObject(body).optJSONArray("results") }.getOrNull() ?: continue
-            val hit = bestUrl(q, List(results.length()) { idx ->
+            val hit = bestUrl(scoreAgainst, List(results.length()) { idx ->
                 val item = results.optJSONObject(idx) ?: return@List null
                 val raw = item.optString("artworkUrl100").trim()
                 if (raw.isEmpty()) return@List null
@@ -452,61 +440,97 @@ internal object OnlineArtwork {
             if (s >= 0) c to s else null
         }.maxByOrNull { it.second }?.first?.imageUrl
 
-    private fun httpGetText(url: String, onNetwork: () -> Unit): String? {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = 4_000
-            conn.readTimeout = 5_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) Qinly/0.1")
-            val code = conn.responseCode
-            onNetwork()
-            if (code != 200) return null
-            conn.inputStream.bufferedReader().use { reader ->
-                val sb = StringBuilder()
-                val buf = CharArray(4096)
-                while (true) {
-                    val n = reader.read(buf)
-                    if (n < 0) break
-                    if (sb.length + n > MAX_JSON_CHARS) return null
-                    sb.append(buf, 0, n)
-                }
-                sb.toString()
+    private fun httpGetText(
+        url: String,
+        onNetwork: () -> Unit,
+        headers: Map<String, String> = emptyMap(),
+    ): String? {
+        var currentUrl = url
+        val initialHost = runCatching { URL(url).host }.getOrDefault("")
+        for (hop in 0..QinlyHttp.MAX_REDIRECT_HOPS) {
+            if (QinlyHttp.validateAndResolveUrl(currentUrl, allowHttp = false, allowPrivateHosts = false) != null) {
+                return null
             }
-        } catch (_: IOException) {
-            null
-        } finally {
-            conn.disconnect()
+            val parsed = URL(currentUrl)
+            val hopHeaders = QinlyHttp.headersForHop(initialHost, parsed.host, headers)
+            val conn = parsed.openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 4_000
+                conn.readTimeout = 5_000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("User-Agent", QinlyHttp.DEFAULT_USER_AGENT)
+                hopHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                val code = conn.responseCode
+                onNetwork()
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (loc.isEmpty() || hop >= QinlyHttp.MAX_REDIRECT_HOPS) return null
+                    currentUrl = URL(parsed, loc).toExternalForm()
+                    continue
+                }
+                if (code != 200) return null
+                return conn.inputStream.bufferedReader().use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        if (sb.length + n > MAX_JSON_CHARS) return null
+                        sb.append(buf, 0, n)
+                    }
+                    sb.toString()
+                }
+            } catch (_: IOException) {
+                return null
+            } finally {
+                conn.disconnect()
+            }
         }
+        return null
     }
 
     private fun downloadImage(url: String): ByteArray? {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = 4_500
-            conn.readTimeout = 7_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) Qinly/0.1")
-            if (conn.responseCode != 200) return null
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            conn.inputStream.use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > MAX_IMAGE_BYTES) return null
-                    out.write(buf, 0, n)
-                }
+        var currentUrl = url
+        for (hop in 0..QinlyHttp.MAX_REDIRECT_HOPS) {
+            if (QinlyHttp.validateAndResolveUrl(currentUrl, allowHttp = false, allowPrivateHosts = false) != null) {
+                return null
             }
-            val bytes = out.toByteArray()
-            if (bytes.size < 128) return null
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            if (opts.outWidth <= 0 || opts.outHeight <= 0) null else bytes
-        } catch (_: IOException) {
-            null
-        } finally {
-            conn.disconnect()
+            val parsed = URL(currentUrl)
+            val conn = parsed.openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 4_500
+                conn.readTimeout = 7_000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("User-Agent", QinlyHttp.DEFAULT_USER_AGENT)
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (loc.isEmpty() || hop >= QinlyHttp.MAX_REDIRECT_HOPS) return null
+                    currentUrl = URL(parsed, loc).toExternalForm()
+                    continue
+                }
+                if (code != 200) return null
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                conn.inputStream.use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > MAX_IMAGE_BYTES) return null
+                        out.write(buf, 0, n)
+                    }
+                }
+                val bytes = out.toByteArray()
+                if (bytes.size < 128) return null
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                return if (opts.outWidth <= 0 || opts.outHeight <= 0) null else bytes
+            } catch (_: IOException) {
+                return null
+            } finally {
+                conn.disconnect()
+            }
         }
+        return null
     }
 }

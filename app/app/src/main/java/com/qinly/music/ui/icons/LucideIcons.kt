@@ -11,10 +11,10 @@ import androidx.compose.ui.unit.dp
 /**
  * Lucide 图标（ISC 许可）。
  *
- * 按需收录界面实际用到的矢量路径，控制安装包体积。
+ * 只放界面真正用到的十几个，不引图标整库——体积见 AGENTS.md §9.1。
  * 路径数据逐字取自 lucide-static v0.468.0 的官方 SVG，没有改造形状；
  * 带 Filled 的变体是同一路径的实心版，用于「已收藏」「正在播放」这类需要形状区分的地方。
- * 视口 24×24，描边 1.5dp，端点与连接处圆角。
+ * 视口 24×24，描边 1.5dp，端点与连接处圆角（AGENTS.md §3.1）。
  */
 object Lucide {
     val House = icon("House") {
@@ -213,6 +213,27 @@ object Lucide {
             "M9.26 7.68 5 12l2 5",
             "m10 14 5 2 3.5-3.5",
             "m18 12 1-1 1 1-1 1Z",
+        )
+    }
+    val Disc3 = icon("Disc3") {
+        stroke(
+            "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0",
+            "M6 12c0-1.7.7-3.2 1.8-4.2",
+            "M10 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
+            "M18 12c0 1.7-.7 3.2-1.8 4.2",
+        )
+    }
+    val ChartNoAxesColumn = icon("ChartNoAxesColumn") {
+        stroke(
+            "M18 20V10",
+            "M12 20V4",
+            "M6 20v-6",
+        )
+    }
+    val Clock = icon("Clock") {
+        stroke(
+            "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0",
+            "M12 6v6l4 2",
         )
     }
 }

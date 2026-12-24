@@ -208,7 +208,7 @@ fun TrackRow(
             }
         } else if (trailing != null) {
             trailing()
-        } else Spacer(Modifier.width(16.dp))
+        } else Spacer(Modifier.width(20.dp))
     }
 }
 

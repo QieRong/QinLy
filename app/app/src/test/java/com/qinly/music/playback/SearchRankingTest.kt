@@ -122,4 +122,15 @@ class SearchRankingTest {
         val merged = SearchRanking.append(page1, page2)
         assertEquals(listOf("a", "c"), merged.map(Track::id))
     }
+
+    @Test fun karaokeAndKtvRankAfterTheOriginal() {
+        for (version in listOf("KTV", "Karaoke")) {
+            val ranked = SearchRanking.rank(listOf(
+                hit("alternate", "星空 ($version)", "甲"),
+                hit("original", "星空", "甲"),
+            ), "星空")
+            assertEquals("original", ranked.first().id)
+            assertTrue(ranked.any { it.id == "alternate" })
+        }
+    }
 }

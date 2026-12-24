@@ -22,7 +22,7 @@ import org.json.JSONException
 /**
  * 轻量持久化：只用 SharedPreferences，不引 Room / DataStore。
  * 存三样东西：上次播放的曲目与位置、收藏的曲目 ID。
- * 控制包体积，这几项轻量状态无需引入数据库。
+ * 包体积优先（AGENTS.md §9.1），这几项用不上数据库。
  */
 object AppPrefs {
 
@@ -319,6 +319,8 @@ object AppPrefs {
     }
 
     /** 一键仅离线模式：关闭全部外部网络请求，本地曲库与已保存信息完全可用。 */
+    internal val networkDisabled: Boolean get() = _offlineOnly.value
+
     fun offlineOnly(ctx: Context): Boolean {
         ensureAppPolicyPrefs(ctx)
         return _offlineOnly.value
@@ -634,6 +636,32 @@ object AppPrefs {
             .putStringSet(KEY_DOWNLOADED, downloaded(ctx) + id)
             .putString(DOWNLOAD_URI_PREFIX + id, uri)
             .apply()
+    }
+
+    /** 删除已下载本地文件后清除单条已下载标记，防止搜索/歌单继续误显「已下载」。 */
+    @Synchronized
+    fun unmarkDownloaded(ctx: Context, id: String) {
+        val current = downloaded(ctx)
+        prefs(ctx).edit()
+            .putStringSet(KEY_DOWNLOADED, current - id)
+            .remove(DOWNLOAD_URI_PREFIX + id)
+            .apply()
+    }
+
+    /** 按已删除的媒体 URI 集合反查并清除全部对应已下载标记。 */
+    @Synchronized
+    fun unmarkDownloadedByUris(ctx: Context, uris: Set<String>) {
+        if (uris.isEmpty()) return
+        val p = prefs(ctx)
+        val current = downloaded(ctx)
+        val toRemove = current.filter { id ->
+            val savedUri = p.getString(DOWNLOAD_URI_PREFIX + id, null)
+            savedUri != null && savedUri in uris
+        }
+        if (toRemove.isEmpty()) return
+        val editor = p.edit().putStringSet(KEY_DOWNLOADED, current - toRemove.toSet())
+        toRemove.forEach { editor.remove(DOWNLOAD_URI_PREFIX + it) }
+        editor.apply()
     }
 
     /**

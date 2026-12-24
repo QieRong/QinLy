@@ -13,8 +13,8 @@
 param(
     [ValidateSet('test', 'lint', 'debug', 'release', 'install', 'all')]
     [string]$Task = 'debug',
-    [string]$JavaHome = $(if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:\Program Files\Java\jdk-17' }),
-    [string]$AndroidHome = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { 'C:\Android\Sdk' }),
+    [string]$JavaHome = $(if ($env:JAVA_HOME) { $env:JAVA_HOME } else { '' }),
+    [string]$AndroidHome = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { '' }),
     [string]$GradleBin = '',
     [string]$BuildDir = (Join-Path $env:TEMP 'qinly-ascii-build'),
     [string]$Serial = '',
@@ -45,9 +45,11 @@ if ($LASTEXITCODE -ge 8) {
     throw "robocopy 同步失败，退出码：$LASTEXITCODE"
 }
 
-$env:JAVA_HOME = $JavaHome
-$env:ANDROID_HOME = $AndroidHome
-$env:ANDROID_SDK_ROOT = $AndroidHome
+if (-not [string]::IsNullOrWhiteSpace($JavaHome)) { $env:JAVA_HOME = $JavaHome }
+if (-not [string]::IsNullOrWhiteSpace($AndroidHome)) {
+    $env:ANDROID_HOME = $AndroidHome
+    $env:ANDROID_SDK_ROOT = $AndroidHome
+}
 
 $wrapperBat = Join-Path $BuildDir 'gradlew.bat'
 if (-not [string]::IsNullOrWhiteSpace($GradleBin) -and (Test-Path $GradleBin)) {

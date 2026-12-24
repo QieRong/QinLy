@@ -12,7 +12,7 @@ internal object BackupJson {
         return sb.toString()
     }
 
-    private fun writeValue(sb: StringBuilder, value: Any?, pretty: Boolean, depth: Int) {
+    internal fun writeValue(sb: Appendable, value: Any?, pretty: Boolean = false, depth: Int = 0) {
         when (value) {
             null -> sb.append("null")
             is Boolean -> sb.append(if (value) "true" else "false")
@@ -60,11 +60,11 @@ internal object BackupJson {
         }
     }
 
-    private fun indent(sb: StringBuilder, depth: Int) {
+    private fun indent(sb: Appendable, depth: Int) {
         repeat(depth * 2) { sb.append(' ') }
     }
 
-    private fun writeString(sb: StringBuilder, s: String) {
+    private fun writeString(sb: Appendable, s: String) {
         sb.append('"')
         for (ch in s) {
             when (ch) {
@@ -106,12 +106,13 @@ internal object BackupJson {
             while (pos < s.length && s[pos] in charArrayOf(' ', '\t', '\r', '\n')) pos++
         }
 
-        fun readValue(): Any? {
+        fun readValue(depth: Int = 0): Any? {
+            require(depth <= 64) { "Excessive JSON nesting" }
             skipWs()
             if (pos >= s.length) error("EOF")
             return when (val ch = s[pos]) {
-                '{' -> readObject()
-                '[' -> readArray()
+                '{' -> readObject(depth)
+                '[' -> readArray(depth)
                 '"' -> readString()
                 't' -> expectLiteral("true", true)
                 'f' -> expectLiteral("false", false)
@@ -121,7 +122,7 @@ internal object BackupJson {
             }
         }
 
-        private fun readObject(): Map<String, Any?> {
+        private fun readObject(depth: Int): Map<String, Any?> {
             pos++ // '{'
             val map = linkedMapOf<String, Any?>()
             skipWs()
@@ -136,7 +137,7 @@ internal object BackupJson {
                 skipWs()
                 if (pos >= s.length || s[pos] != ':') error("Expected ':'")
                 pos++
-                val value = readValue()
+                val value = readValue(depth + 1)
                 map[key] = value
                 skipWs()
                 if (pos >= s.length) error("Unterminated object")
@@ -151,7 +152,7 @@ internal object BackupJson {
             }
         }
 
-        private fun readArray(): List<Any?> {
+        private fun readArray(depth: Int): List<Any?> {
             pos++ // '['
             val list = mutableListOf<Any?>()
             skipWs()
@@ -160,7 +161,7 @@ internal object BackupJson {
                 return list
             }
             while (true) {
-                list += readValue()
+                list += readValue(depth + 1)
                 skipWs()
                 if (pos >= s.length) error("Unterminated array")
                 when (s[pos]) {

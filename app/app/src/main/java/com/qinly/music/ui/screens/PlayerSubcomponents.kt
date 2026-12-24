@@ -17,7 +17,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,10 +56,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import kotlin.math.abs
+import kotlin.math.hypot
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -268,7 +276,7 @@ internal fun AudioOutputRouteChip(
     }
 }
 
-/** 顶栏：收起、收藏、（仅在线曲目）下载、更多。 */
+/** 顶栏：收起、收藏、（仅在线曲目）下载、可选平板扩展动作、更多；始终保持单排克制。 */
 @Composable
 internal fun PlayerTopBar(
     palette: Palette,
@@ -282,6 +290,7 @@ internal fun PlayerTopBar(
     onCancelDownload: () -> Unit,
     onRetryDownload: () -> Unit,
     onMore: () -> Unit,
+    extraActions: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val s = LocalStrings.current
     Row(
@@ -312,6 +321,7 @@ internal fun PlayerTopBar(
                     showDoneBadge = true,
                 )
             }
+            extraActions?.invoke(this)
             IconAction(
                 icon = Lucide.EllipsisVertical,
                 palette = palette,
@@ -423,6 +433,9 @@ internal fun BreathingPlayerCover(
     reducedMotion: Boolean,
     onCollapse: () -> Unit,
     onBitmapLoaded: (String, Bitmap?) -> Unit,
+    onClick: (() -> Unit)? = null,
+    clickEnabled: Boolean = true,
+    clickLabel: String? = null,
 ) {
     val coverScale by animateFloatAsState(
         targetValue = if (isPlaying) 1f else 0.94f,
@@ -436,21 +449,63 @@ internal fun BreathingPlayerCover(
     )
     var pull by remember(track.id) { mutableFloatStateOf(0f) }
     val collapse by rememberUpdatedState(onCollapse)
+    val tapAction by rememberUpdatedState(onClick)
+    val tapEnabled by rememberUpdatedState(clickEnabled)
+    val a11yModifier = if (onClick != null && clickEnabled && clickLabel != null) {
+        Modifier.semantics {
+            onClick(label = clickLabel) {
+                tapAction?.invoke()
+                true
+            }
+        }
+    } else Modifier
     AnimatedContent(
         modifier = Modifier
+            .then(a11yModifier)
             .graphicsLayer { translationY = pull * 0.55f }
             .pointerInput(track.id) {
                 val threshold = 80.dp.toPx()
-                // 只在封面接管下拖，取消或越界松手清空位移，单次手势只收起一次。
-                detectVerticalDragGestures(
-                    onDragStart = { pull = 0f },
-                    onDragCancel = { pull = 0f },
-                    onDragEnd = {
-                        val dismiss = pull >= threshold
-                        pull = 0f
-                        if (dismiss) collapse()
-                    },
-                ) { _, delta -> pull = (pull + delta).coerceIn(0f, threshold * 2f) }
+                val slop = viewConfiguration.touchSlop
+                // 封面轻点进全屏歌词与下滑 80dp 收起在同一手势状态机内互斥：超出 touchSlop 立即取消轻点判定。
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    val startPos = down.position
+                    var dragging = false
+                    var movedBeyondSlop = false
+                    var cancelled = false
+                    pull = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (change.isConsumed && !dragging) {
+                            cancelled = true
+                            break
+                        }
+                        if (change.changedToUpIgnoreConsumed()) {
+                            break
+                        }
+                        val delta = change.positionChange()
+                        val totalDx = change.position.x - startPos.x
+                        val totalDy = change.position.y - startPos.y
+                        if (!movedBeyondSlop && hypot(totalDx.toDouble(), totalDy.toDouble()) > slop) {
+                            movedBeyondSlop = true
+                            if (abs(totalDy) >= abs(totalDx)) {
+                                dragging = true
+                            }
+                        }
+                        if (dragging) {
+                            pull = (pull + delta.y).coerceIn(0f, threshold * 2f)
+                            change.consume()
+                        }
+                    }
+                    val dismiss = dragging && pull >= threshold
+                    pull = 0f
+                    when {
+                        dismiss -> collapse()
+                        !cancelled && !dragging && !movedBeyondSlop && tapEnabled -> tapAction?.invoke()
+                    }
+                }
             },
         targetState = track,
         contentKey = { it.id },

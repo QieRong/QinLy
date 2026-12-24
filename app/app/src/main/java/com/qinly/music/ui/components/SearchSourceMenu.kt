@@ -1,228 +1,200 @@
 package com.qinly.music.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.qinly.music.data.AppPrefs
-import com.qinly.music.data.LxSourceEntry
-import com.qinly.music.data.MusicSourcePrefs
-import com.qinly.music.data.MusicSourceSelection
-import com.qinly.music.data.PresetResolver
-import com.qinly.music.data.visibleResolvers
-import com.qinly.music.i18n.LocalStrings
-import com.qinly.music.i18n.catalogSourceLabel
-import com.qinly.music.i18n.resolverError
-import com.qinly.music.i18n.resolverName
-import com.qinly.music.i18n.wbUi
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.qinly.music.data.*
+import com.qinly.music.i18n.*
 import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
+import com.qinly.music.ui.adaptive.rememberWindowMetrics
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.Palette
-import com.qinly.music.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun resolverToggle(): (LxSourceEntry, Boolean) -> Unit {
+internal fun sourceOptionToggle(select: Boolean = false): (SourceOption, Boolean) -> Unit {
     val context = LocalContext.current
     val s = LocalStrings.current
     val scope = rememberCoroutineScope()
-    return { entry, on ->
-        val preset = PresetResolver.find(entry.id)
+    return { option, on ->
+        val preset = option.resolver?.let { PresetResolver.find(it.id) }
+        val current = MusicSourcePrefs.observe(context).value
+        val needsInstall = preset != null && current.lxSources.none { it.id == preset.id }
+        // 快速连点只受理首个初始化请求，切页后取消，未安装预置源不在离线时拉取，已安装预置源直接切换不重载。
         when {
-            MusicSourcePrefs.observe(context).value.loadingResolverId != null -> Unit
-            !on -> MusicSourcePrefs.setActiveLxSource(context, null)
-            AppPrefs.offlineOnly(context) -> Hints.show(s.wbUi.offlineModeBlocked)
-            preset == null -> MusicSourcePrefs.setActiveLxSource(context, entry.id)
-            else -> scope.launch {
+            current.loadingResolverId != null -> Unit
+            on && needsInstall && AppPrefs.offlineOnly(context) -> Hints.show(s.wbUi.offlineModeBlocked)
+            on && preset != null && needsInstall -> scope.launch {
                 val result = MusicSourcePrefs.preparePreset(context, preset, activate = true)
                 s.resolverError(result)?.let { Hints.show(it, tone = HintTone.Error) }
             }
+            else -> MusicSourcePrefs.changeOption(context, option.key, on, select)
         }
     }
 }
 
-/**
- * 搜索页顶部多源切换胶囊栏：
- * - 默认内置通道严格使用匿名代号（音源 A～D），用户新导入音源直接按源自身名称展示，与音源管理页保持同步；
- * - 选中态通过强调色底 + 1.5dp 描边 + 对勾图标三重标识，并自动平滑滚入可视区；
- * - 快速切换只查询最终选中的通道，批量下载期间禁用切源。
- */
+internal fun sourceButtonFits(widthPx: Int, searchMinPx: Int, buttonPx: Int, gapPx: Int): Boolean =
+    widthPx >= searchMinPx + buttonPx + gapPx + 2
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun SearchSourceTabs(
+internal fun SearchWithSource(
     sources: MusicSourceSelection,
     palette: Palette,
     enabled: Boolean,
-    onSelect: (String) -> Unit,
+    onOpen: () -> Unit,
+    onManage: () -> Unit,
+    field: @Composable (Modifier) -> Unit,
 ) {
     val s = LocalStrings.current
-    val list = sources.activeSearchSources
-    val resolvers = sources.visibleResolvers
-    val toggle = resolverToggle()
-    val selected = list.indexOfFirst { it.id == sources.selected?.id }.coerceAtLeast(0)
-    val listState = rememberLazyListState()
-    val reducedMotion = rememberReducedMotion()
-
-    LaunchedEffect(selected, list.size) {
-        if (selected in list.indices) {
-            if (reducedMotion) listState.scrollToItem(selected)
-            else listState.animateScrollToItem(selected)
+    val options = remember(sources) { sources.sourceOptions.filter { it.enabled } }
+    val active = options.find { it.key == sources.selectedOptionKey }
+    val label = active?.let { s.sourceOptionLabel(it) } ?: s.musicSources
+    val toggle = sourceOptionToggle(select = true)
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val metrics = rememberWindowMetrics()
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        val style = AppTypography.bodyMedium
+        val textWidth = measurer.measure(label, style, maxLines = 1).size.width
+        val target = with(density) { (textWidth.toDp() + 48.dp).coerceIn(72.dp, 148.dp) }
+        val inline = with(density) {
+            sourceButtonFits(constraints.maxWidth, 192.dp.roundToPx(), target.roundToPx(), 8.dp.roundToPx())
+        }
+        val button: @Composable () -> Unit = {
+            OutlinedButton(
+                enabled = enabled && sources.loadingResolverId == null,
+                onClick = {
+                    onOpen()
+                    if (options.isEmpty()) onManage() else expanded = true
+                },
+                modifier = Modifier.width(if (inline) target else maxWidth).heightIn(min = 48.dp)
+                    .semantics { contentDescription = s.musicSources + " · " + label },
+                border = BorderStroke(1.dp, if (enabled) palette.accent else palette.divider),
+                contentPadding = PaddingValues(horizontal = 10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.accent),
+            ) {
+                Text(label, Modifier.weight(1f, fill = false), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(4.dp))
+                Icon(Lucide.ChevronDown, null, Modifier.size(20.dp))
+            }
+        }
+        if (inline) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                field(Modifier.weight(1f))
+                button()
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                field(Modifier.fillMaxWidth())
+                button()
+            }
         }
     }
-
-    Column(Modifier.fillMaxWidth()) {
-        if (resolvers.isNotEmpty()) {
-            val resolverState = rememberLazyListState()
-            val active = resolvers.indexOfFirst { it.id == sources.activeLxSourceId }
-            LaunchedEffect(active, resolvers.size) {
-                if (active >= 0) {
-                    if (reducedMotion) resolverState.scrollToItem(active) else resolverState.animateScrollToItem(active)
-                }
-            }
-            LazyRow(
-                state = resolverState,
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp).selectableGroup(),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                itemsIndexed(resolvers, key = { _, entry -> entry.id }) { index, entry ->
-                    val busy = entry.id == sources.loadingResolverId
-                    SourceChannelPill(
-                        label = s.resolverName(entry) + if (busy) "…" else "",
-                        selected = index == active,
-                        enabled = enabled && sources.loadingResolverId == null,
-                        palette = palette,
-                        reducedMotion = reducedMotion,
-                        onClick = { toggle(entry, index != active) },
-                    )
-                }
+    if (!expanded || !enabled) return
+    val close = { expanded = false }
+    val body: @Composable (Boolean) -> Unit = { isBottomSheet ->
+        SourcePicker(options, active?.key, palette, isBottomSheet, { close(); onManage() }) { option ->
+            close()
+            if (option.key != active?.key) toggle(option, true)
+        }
+    }
+    if (metrics.useCenteredSheetDialog) {
+        Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(12.dp), Alignment.Center) {
+                Surface(
+                    modifier = Modifier.widthIn(max = 480.dp).heightIn(max = (maxHeight * 0.85f).coerceAtMost(560.dp)),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                ) { body(false) }
             }
         }
-        if (list.isNotEmpty()) {
-            LazyRow(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .selectableGroup(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                itemsIndexed(list, key = { _, src -> src.id }) { index, source ->
-                    val isSelected = index == selected
-                    SourceChannelPill(
-                        label = s.catalogSourceLabel(source),
-                        selected = isSelected,
-                        enabled = enabled,
-                        palette = palette,
-                        reducedMotion = reducedMotion,
-                        onClick = { if (!isSelected) onSelect(source.id) },
-                    )
-                }
-            }
-        }
+    } else {
+        ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest) { body(true) }
     }
 }
 
 @Composable
-private fun SourceChannelPill(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
+private fun SourcePicker(
+    options: List<SourceOption>,
+    active: String?,
     palette: Palette,
-    reducedMotion: Boolean,
-    onClick: () -> Unit,
+    isBottomSheet: Boolean,
+    onManage: () -> Unit,
+    onSelect: (SourceOption) -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.95f else 1f,
-        animationSpec = tween(if (reducedMotion) 0 else 120),
-        label = "sourcePillScale",
-    )
-    Box(
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .selectable(
-                selected = selected,
-                enabled = enabled,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Tab,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    val s = LocalStrings.current
+    val extra = s.sourceManagerExtras
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = options.filter { s.sourceOptionLabel(it).contains(query.trim(), ignoreCase = true) }
+    val state = rememberLazyListState()
+    LaunchedEffect(query, active) {
+        state.scrollToItem(if (query.isBlank()) filtered.indexOfFirst { it.key == active }.coerceAtLeast(0) else 0)
+    }
+    Column(
+        Modifier.fillMaxWidth()
+            .then(if (isBottomSheet) Modifier.imePadding().navigationBarsPadding() else Modifier)
+            .padding(horizontal = 20.dp, vertical = 8.dp),
     ) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = if (selected) palette.accent.copy(alpha = 0.16f) else palette.surface,
-            border = BorderStroke(
-                width = if (selected) 1.5.dp else 1.dp,
-                color = if (selected) palette.accent else palette.divider,
-            ),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Lucide.Check,
-                        contentDescription = null,
-                        tint = palette.accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(s.musicSources, Modifier.weight(1f), color = palette.onBackground, style = AppTypography.titleMedium)
+            IconAction(Lucide.Settings, palette, s.sourceManage.openSourceManager, onClick = onManage)
+        }
+        if (options.size > 7) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(extra.filterSources, maxLines = 1, color = palette.onBackgroundMuted) },
+                leadingIcon = { Icon(Lucide.Search, null, tint = palette.onBackgroundMuted) },
+                trailingIcon = { if (query.isNotEmpty()) IconAction(Lucide.X, palette, s.clearSearch, onClick = { query = "" }) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = palette.onBackground,
+                    unfocusedTextColor = palette.onBackground,
+                    focusedBorderColor = palette.accent,
+                    unfocusedBorderColor = palette.divider,
+                    cursorColor = palette.accent,
+                ),
+            )
+        }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).selectableGroup(), state = state) {
+            if (filtered.isEmpty()) item {
+                Text(extra.noFilteredSources, Modifier.padding(vertical = 20.dp), color = palette.onBackgroundMuted)
+            }
+            items(filtered, key = { it.key }) { option ->
+                val checked = option.key == active
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .selectable(checked, role = Role.RadioButton, onClick = { onSelect(option) })
+                    .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.sourceOptionLabel(option), Modifier.weight(1f), style = AppTypography.bodyMedium,
+                        color = if (checked) palette.accent else palette.onBackground)
+                    if (checked) Icon(Lucide.Check, null, tint = palette.accent)
                 }
-                Text(
-                    text = label,
-                    modifier = Modifier.widthIn(max = 180.dp),
-                    style = AppTypography.bodyMedium,
-                    color = when {
-                        !enabled -> palette.onBackgroundMuted.copy(alpha = 0.5f)
-                        selected -> palette.accent
-                        else -> palette.onBackgroundMuted
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Hairline(palette)
             }
         }
     }

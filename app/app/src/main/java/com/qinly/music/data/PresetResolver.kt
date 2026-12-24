@@ -4,8 +4,8 @@ import com.qinly.music.playback.LxInitReport
 import java.security.MessageDigest
 
 /**
- * 可选预置远程外部音源注册表（公开开源版本默认留空，不内置任何第三方脚本地址与摘要）。
- * 外部音源统一由用户在应用内通过链接或本机文件自行导入与管理。
+ * 预置远程解析源扩展点。
+ * 公开版本不内置任何第三方脚本入口与摘要，所有外部解析脚本均由用户自行导入。
  */
 internal enum class PresetResolver(val url: String, private val digest: String) {
     ;
@@ -21,17 +21,13 @@ internal enum class PresetResolver(val url: String, private val digest: String) 
     }
 }
 
-/** 列表占位只用于显示，不能写进已安装列表，也不能凭推测开启曲库。 */
+/** 仅返回用户自行导入的解析脚本列表。 */
 internal val MusicSourceSelection.visibleResolvers: List<LxSourceEntry>
-    get() = buildList {
-        for (preset in PresetResolver.entries) {
-            if (preset.id !in deletedBuiltins) add(lxSources.firstOrNull { it.id == preset.id } ?: preset.entry)
-        }
-        addAll(lxSources.filter { PresetResolver.find(it.id) == null })
-    }
+    get() = lxSources.filter { PresetResolver.find(it.id) == null }
 
 internal fun MusicSourceSelection.withoutResolver(id: String): MusicSourceSelection = copy(
     lxSources = lxSources.filterNot { it.id == id },
+    enabledBuiltins = enabledBuiltins - id,
     activeLxSourceId = activeLxSourceId.takeUnless { it == id },
     deletedBuiltins = if (PresetResolver.find(id) == null) deletedBuiltins else deletedBuiltins + id,
     loadingResolverId = loadingResolverId.takeUnless { it == id },
@@ -43,6 +39,7 @@ internal fun MusicSourceSelection.withResolver(entry: LxSourceEntry, activate: B
     } else lxSources + entry
     val next = copy(
         lxSources = entries,
+        enabledBuiltins = if (activate) enabledBuiltins + entry.id else enabledBuiltins,
         activeLxSourceId = if (activate) entry.id else activeLxSourceId,
         deletedBuiltins = deletedBuiltins - entry.id,
     )
@@ -54,7 +51,7 @@ internal fun MusicSourceSelection.withResolver(entry: LxSourceEntry, activate: B
 
 internal fun LxInitReport.canResolvePreset(): Boolean =
     ok && "musicUrl" in actions && platforms.any { p ->
-        MusicSourceSelection.ALL_BUILTINS.any { it.platformCode.equals(p, ignoreCase = true) }
+        MusicSourceSelection.ALL_PLATFORMS.any { it.platformCode.equals(p, ignoreCase = true) }
     }
 
 internal enum class ResolverResult { Ready, Offline, Unavailable, Changed, Invalid, Busy }

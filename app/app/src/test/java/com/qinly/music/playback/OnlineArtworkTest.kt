@@ -3,24 +3,26 @@ package com.qinly.music.playback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class OnlineArtworkTest {
 
     @Test
-    fun upgradeImageUrl_upgradesAllThreeProvidersToHttpsHd() {
+    fun upgradeImageUrl_upgradesPublicThumbnailsToHttpsHd() {
         assertEquals(
-            "https://imge.kugou.com/stdmusic/400/20200620/abc.jpg",
-            OnlineArtwork.upgradeImageUrl("http://imge.kugou.com/stdmusic/{size}/20200620/abc.jpg"),
+            "https://img.example.invalid/cover/400/20200620/abc.jpg",
+            OnlineArtwork.upgradeImageUrl("http://img.example.invalid/cover/{size}/20200620/abc.jpg"),
         )
         assertEquals(
             "https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/xx/600x600bb.jpg",
             OnlineArtwork.upgradeImageUrl("https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/xx/100x100bb.jpg"),
         )
         assertEquals(
-            "https://p1.music.126.net/abc/123.jpg?param=640y640",
-            OnlineArtwork.upgradeImageUrl("http://p1.music.126.net/abc/123.jpg"),
+            "https://img.example.invalid/abc/123.jpg",
+            OnlineArtwork.upgradeImageUrl("http://img.example.invalid/abc/123.jpg"),
         )
     }
 
@@ -85,5 +87,51 @@ class OnlineArtworkTest {
         // 外语带括号译名也能正常得分匹配
         val aimer = OnlineArtwork.ArtworkCandidate("カタオモイ", "Aimer", "daydream", "https://d.jpg")
         assertTrue(OnlineArtwork.scoreCandidate("カタオモイ (单相思)", "Aimer", "デイドリーム", aimer) > 0)
+    }
+
+    @Test
+    fun traditionalChineseAndBilingualStageName_matchAccuratelyWithoutSplittingEnglishNames() {
+        val prev = OnlineArtwork.simplifiedConverter
+        try {
+            OnlineArtwork.simplifiedConverter = LyricDisplay.readNormalizer { name ->
+                listOf(
+                    File("src/main/assets/opencc/$name"),
+                    File("app/src/main/assets/opencc/$name"),
+                ).first(File::isFile).inputStream()
+            }
+            // 繁体歌名 + 英文艺名空格中文艺名 匹配简体标准候选
+            assertTrue(OnlineArtwork.titlesMatch("來自天堂的魔鬼", "来自天堂的魔鬼"))
+            val simplifiedCandidate = OnlineArtwork.ArtworkCandidate(
+                title = "来自天堂的魔鬼",
+                artist = "邓紫棋",
+                album = "新的心跳",
+                imageUrl = "https://img.example.invalid/demo/cover.jpg",
+            )
+            assertTrue(
+                "繁简歌名 + G.E.M. 鄧紫棋 必须命中简体候选",
+                OnlineArtwork.scoreCandidate("來自天堂的魔鬼", "G.E.M. 鄧紫棋", "新的心跳", simplifiedCandidate) > 0,
+            )
+            val bilingualCandidate = OnlineArtwork.ArtworkCandidate(
+                title = "來自天堂的魔鬼",
+                artist = "G.E.M.鄧紫棋",
+                album = "新的心跳",
+                imageUrl = "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg",
+            )
+            assertTrue(
+                "无空格 G.E.M.鄧紫棋 同样必须命中",
+                OnlineArtwork.scoreCandidate("来自天堂的魔鬼", "G.E.M. 邓紫棋", "", bilingualCandidate) > 0,
+            )
+            assertEquals("邓紫棋", OnlineArtwork.fallbackPrimaryArtist("G.E.M. 鄧紫棋"))
+
+            // 纯英文歌手不得按空格拆成单独名字，避免 Taylor Swift 误匹配 Taylor Dayne
+            val taylorSet = OnlineArtwork.artistSet("Taylor Swift")
+            assertFalse(taylorSet.contains("taylor"))
+            assertFalse(taylorSet.contains("swift"))
+            val wrongTaylor = OnlineArtwork.ArtworkCandidate("Love Story", "Taylor Dayne", "Album", "https://x.jpg")
+            assertTrue(OnlineArtwork.scoreCandidate("Love Story", "Taylor Swift", "", wrongTaylor) < 0)
+            assertNull(OnlineArtwork.fallbackPrimaryArtist("Taylor Swift"))
+        } finally {
+            OnlineArtwork.simplifiedConverter = prev
+        }
     }
 }

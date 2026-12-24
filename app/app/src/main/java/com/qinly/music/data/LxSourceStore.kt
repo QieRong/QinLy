@@ -109,7 +109,7 @@ internal object LxSourceStore {
 
     private val headerTag = Regex("""^\s*\*?\s*@([A-Za-z]+)\s+(.+?)\s*$""")
 
-    /** 宽松识别外部兼容 JS 音源脚本：支持明文与混淆脚本。 */
+    /** 宽松识别兼容解析脚本：支持明文和混淆脚本格式。 */
     fun looksLikeLxScript(rawScript: String): Boolean {
         if (rawScript.isBlank() || rawScript.length > MAX_SCRIPT_BYTES || '\u0000' in rawScript) return false
         val trimmed = rawScript.removePrefix("\uFEFF").trimStart()

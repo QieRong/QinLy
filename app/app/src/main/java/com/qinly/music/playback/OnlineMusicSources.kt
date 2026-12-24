@@ -149,7 +149,7 @@ internal object OnlineMusicSources {
     /**
      * 计算当前音源支持的全部下载/播放档位（按 128k → 320k → FLAC 升序）：
      * - 激活洛雪 JS 且声明了具体音质表时，以脚本声明与原生自带能力取并集（不虚标不支持的高档）；
-     * - 5sing 原生支持无损，自带 A/B 支持 128k+320k，自带 C 免登仅 128k。
+     * - 仅按用户自行导入音源或激活脚本实际声明的档位返回可用音质。
      */
     internal fun supportedQualitiesFor(sources: MusicSourceSelection, cfg: MusicSourceConfig?): List<Quality> {
         if (cfg == null) return listOf(Quality.NORMAL, Quality.HIGH)
@@ -211,7 +211,7 @@ internal object OnlineMusicSources {
         val platform = cfg.platformCode
         val lxSupports = platform != null && sources.activeLxSource?.supportsPlatform(platform) == true
         if (lxSupports) return true
-        if (!cfg.isBuiltin) return true
+        if (!cfg.isBuiltin) return cfg.id !in sources.disabledUnlockedBuiltins
         if (!sources.isBuiltinEnabled(cfg.id)) return false
         return cfg.id in setOf(
             MusicSourceSelection.KUWO.id,
@@ -239,7 +239,9 @@ internal object OnlineMusicSources {
         val cacheKey = downloadCacheKey(track.id, quality, activeLxId, allowCrossFallback)
         val exactKey = downloadCacheKey(track.id, quality, activeLxId, false)
         val now = System.currentTimeMillis()
-        if (!bypassCache) {
+        val originCfg = sourceOfTrack(sel, track)
+        val cacheAllowed = allowCrossFallback || originCfg == null || canResolveChannel(sel, originCfg)
+        if (!bypassCache && cacheAllowed) {
             (downloadUrlCache[cacheKey] ?: downloadUrlCache[exactKey])
                 ?.takeIf { it.expiresAtMs > now }
                 ?.let { return it.url }
@@ -364,8 +366,10 @@ internal object OnlineMusicSources {
             }
             return null
         }
-        // 2. 匹配用户导入的青律 v1 JSON 源
-        val config = sel.configs.firstOrNull { it.remoteTrackId(track.id) != null } ?: return null
+        // 2. 匹配用户导入的青律 v1 JSON 源（已关闭源禁止解析）
+        val config = sel.configs.firstOrNull {
+            it.id !in sel.disabledUnlockedBuiltins && it.remoteTrackId(track.id) != null
+        } ?: return null
         val id = config.remoteTrackId(track.id) ?: return null
         val path = if (download) config.downloadPath ?: return null else config.playPath
         return ImportedMusicSource.link(config, path, id)
@@ -465,51 +469,7 @@ internal object OnlineMusicSources {
         candidates: List<Track>,
         maxDurationDiffMs: Long = 5_000L,
         requireExactTitleWhenRelaxed: Boolean = false,
-    ): List<Track> {
-        val normTitle = normalizeMatchKey(target.title)
-        if (normTitle.isEmpty()) return emptyList()
-        val targetArtists = splitArtists(target.artist)
-        val targetVersion = LyricVersion(target.title, target.artist, target.album)
-        val scored = mutableListOf<Pair<Track, Int>>()
-        for (cand in candidates) {
-            if (!cand.downloadable && cand.source == TrackSource.Local) continue
-            val candTitle = normalizeMatchKey(cand.title)
-            val titleExact = candTitle == normTitle
-            val titleContains = !titleExact && (candTitle.contains(normTitle) || normTitle.contains(candTitle))
-            if (!titleExact && !titleContains) continue
-            if (targetVersion.hasTitleConflict(cand.title)) continue
-            val diffMs = if (target.durationMs > 0L && cand.durationMs > 0L) abs(target.durationMs - cand.durationMs) else 0L
-            if (target.durationMs > 0L && cand.durationMs > 0L && diffMs > maxDurationDiffMs) continue
-            if (requireExactTitleWhenRelaxed && diffMs > 5_000L && !titleExact) continue
-            val candArtists = splitArtists(cand.artist)
-            val artistOverlap = targetArtists.isEmpty() || candArtists.isEmpty() ||
-                targetArtists.any { ta -> candArtists.any { ca -> ca == ta || ca.contains(ta) || ta.contains(ca) } }
-            if (!artistOverlap) continue
-            var score = if (titleExact) 100 else 60
-            if (targetArtists.isNotEmpty() && candArtists.isNotEmpty() &&
-                targetArtists.any { it in candArtists }
-            ) score += 35
-            if (target.durationMs > 0L && cand.durationMs > 0L) {
-                score += when {
-                    diffMs <= 1500L -> 25
-                    diffMs <= 3000L -> 15
-                    diffMs <= 5000L -> 5
-                    else -> -10
-                }
-            }
-            scored += cand to score
-        }
-        return scored.sortedByDescending { it.second }.map { it.first }
-    }
-
-    private fun normalizeMatchKey(raw: String): String =
-        raw.lowercase().replace(Regex("""[\s\-_()（）\[\]【】·.,，。'"!?！？/]+"""), "")
-
-    private fun splitArtists(raw: String): Set<String> =
-        raw.split('/', '&', '、', ',', '，', ';')
-            .map { normalizeMatchKey(it) }
-            .filter { it.isNotEmpty() }
-            .toSet()
+    ): List<Track> = rankRecordingCandidates(target, candidates, maxDurationDiffMs, requireExactTitleWhenRelaxed)
 
     private suspend fun crossSourceFallbackUrl(
         context: Context,

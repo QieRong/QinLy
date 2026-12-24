@@ -140,14 +140,11 @@ class LocalMusicAndLinkedFolderTest {
     }
 
     @Test
-    fun collectionTitleSanitizerStripsCommercialBrandsWithoutFalsePositives() {
-        assertEquals("热歌榜", CollectionTitleSanitizer.sanitize("酷我热歌榜", isChart = true))
-        assertEquals("飙升榜", CollectionTitleSanitizer.sanitize("云音乐飙升榜", isChart = true))
-        assertEquals("热歌榜", CollectionTitleSanitizer.sanitize("QQ音乐热歌榜", isChart = true))
-        assertEquals("TOP500", CollectionTitleSanitizer.sanitize("酷狗TOP500", isChart = true))
-        assertEquals("原创音乐人榜", CollectionTitleSanitizer.sanitize("酷狗音乐人榜", isChart = true))
-        assertEquals("综合热榜", CollectionTitleSanitizer.sanitize("酷我音乐榜", isChart = true))
-        // 不误伤正常中文词
+    fun collectionTitleSanitizerCleansSeparatorsAndFallbacks() {
+        assertEquals("热歌榜", CollectionTitleSanitizer.sanitize(" - 热歌榜 - ", isChart = true))
+        assertEquals("飙升榜", CollectionTitleSanitizer.sanitize(" · 飙升榜 · ", isChart = true))
+        assertEquals("综合热榜", CollectionTitleSanitizer.sanitize("榜", isChart = true))
+        assertEquals("精选歌单", CollectionTitleSanitizer.sanitize("   ", isChart = false))
         assertEquals("云端漫步", CollectionTitleSanitizer.sanitize("云端漫步", isChart = false))
         assertEquals("酷炫电音", CollectionTitleSanitizer.sanitize("酷炫电音", isChart = false))
     }

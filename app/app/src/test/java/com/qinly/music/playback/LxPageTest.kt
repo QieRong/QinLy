@@ -57,7 +57,7 @@ class LxPageTest {
         assertFalse(page.isCurrent(page, 3))
     }
 
-    @Test fun supportedTiersKeepImportedSourceDefaults() {
+    @Test fun initTimeoutAndSupportedTiersKeepImportedSourceDefaults() {
         assertEquals(8_000L, LxJsEngine.initTimeoutMs("lx:custom"))
         val tiers = listOf("128k", "192k", "320k", "flac", "flac24bit")
         assertEquals(tiers.reversed(), LxJsEngine.lxQualityCandidates(Quality.LOSSLESS, tiers))
@@ -66,7 +66,7 @@ class LxPageTest {
 
     @Test fun nonAsciiHeadersFromThirdPartyScriptsAreSanitizedForHttpUrlConnection() {
         assertEquals("User-Agent", LxJsEngine.sanitizeHeaderName(" User-Agent:\r\n "))
-        assertEquals("LX-Music-Mobile/", LxJsEngine.sanitizeHeaderValue("LX-Music-Mobile/示例音源"))
+        assertEquals("LX-Music-Mobile/", LxJsEngine.sanitizeHeaderValue("LX-Music-Mobile/自定义脚本"))
         assertEquals("application/json", LxJsEngine.sanitizeHeaderValue(" application/json\r\n"))
         assertEquals("", LxJsEngine.sanitizeHeaderValue("纯中文头"))
     }

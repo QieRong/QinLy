@@ -59,7 +59,6 @@ import com.qinly.music.data.SongEdits
 import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
 import com.qinly.music.i18n.LocalStrings
-import com.qinly.music.i18n.wbUi
 import com.qinly.music.playback.AudioEffectsEngine
 import com.qinly.music.playback.AudioOutputType
 import com.qinly.music.playback.AudioRouteMonitor
@@ -70,7 +69,6 @@ import com.qinly.music.playback.LyricDisplay
 import com.qinly.music.playback.LyricLine
 import com.qinly.music.playback.LyricNeeds
 import com.qinly.music.playback.LyricOrigin
-import com.qinly.music.playback.LyricScrollPolicy
 import com.qinly.music.playback.Lyrics
 import com.qinly.music.playback.OnlineLyrics
 import com.qinly.music.playback.PlayMode
@@ -82,13 +80,7 @@ import com.qinly.music.i18n.ActionText
 import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.adaptive.rememberWindowMetrics
-import com.qinly.music.ui.components.EditSongSheet
-import com.qinly.music.ui.components.EqualizerSheet
 import com.qinly.music.ui.components.LyricsPane
-import com.qinly.music.ui.components.LyricsSearchSheet
-import com.qinly.music.ui.components.LyricsWorkbenchSheet
-import com.qinly.music.ui.components.PlayerMenuSheet
-import com.qinly.music.ui.components.QueueSheet
 import com.qinly.music.ui.components.ResizablePlayerPanes
 import com.qinly.music.ui.components.TransportBlock
 import com.qinly.music.ui.components.invalidateArtwork
@@ -185,7 +177,6 @@ fun PlayerScreen(
     var showLyricsSearch by remember(track.id) { mutableStateOf(false) }
     var showLyricsWorkbench by remember(track.id) { mutableStateOf(false) }
     val lyricOffsetMs = edit?.lyricOffsetMs ?: 0L
-    val wb = s.wbUi
     var wideLyricsExpanded by rememberSaveable(track.id) { mutableStateOf(false) }
     var fileLines by remember(track.id) { mutableStateOf(emptyList<LyricLine>()) }
     var fileChecked by remember(track.id, revision) { mutableStateOf(false) }
@@ -374,6 +365,27 @@ fun PlayerScreen(
                             onCancelDownload = { onCancelDownload(track) },
                             onRetryDownload = { onRetryDownload(track) },
                             onMore = { showMenu = true },
+                            extraActions = {
+                                PlayerWideLyricsMenuAction(
+                                    palette = palette,
+                                    hasRomaji = Lyrics.hasRomaji(lines),
+                                    hasTranslation = Lyrics.hasTranslation(lines),
+                                    showRomaji = showRomajiPref,
+                                    showTranslation = showTranslationPref,
+                                    lyricOffsetMs = lyricOffsetMs,
+                                    onToggleRomaji = {
+                                        AppPrefs.setShowLyricRomaji(context, it)
+                                        Hints.show(if (it) actions.readingOn else actions.readingOff)
+                                    },
+                                    onToggleTranslation = {
+                                        AppPrefs.setShowLyricTranslation(context, it)
+                                        Hints.show(if (it) actions.translationOn else actions.translationOff)
+                                    },
+                                    onOpenWorkbench = { showLyricsWorkbench = true },
+                                    onSearchLyrics = { showLyricsSearch = true },
+                                    onImportLyrics = chooseLyrics,
+                                )
+                            },
                         )
                         Spacer(Modifier.height(8.dp))
                         ResizablePlayerPanes(
@@ -458,23 +470,26 @@ fun PlayerScreen(
                                 reducedMotion = reducedMotion,
                                 onCollapse = onBack,
                                 onBitmapLoaded = { id, bmp -> if (id == track.id) resolvedCover = id to bmp },
+                                onClick = openFullLyrics,
+                                clickEnabled = canOpenFullLyrics,
+                                clickLabel = s.lyrics,
                             )
                         }
                         Spacer(Modifier.width(20.dp))
                         Column(Modifier.weight(1.15f).fillMaxHeight()) {
                             PlayerTopBar(
-                            palette = palette,
-                            track = track,
-                            isFavorite = isFavorite,
-                            downloadState = trackDownloadState,
-                            ownedLocally = trackOwnedLocally,
-                            onBack = onBack,
-                            onToggleFavorite = onToggleFavorite,
-                            onDownload = { onRequestDownload(track) },
-                            onCancelDownload = { onCancelDownload(track) },
-                            onRetryDownload = { onRetryDownload(track) },
-                            onMore = { showMenu = true },
-                        )
+                                palette = palette,
+                                track = track,
+                                isFavorite = isFavorite,
+                                downloadState = trackDownloadState,
+                                ownedLocally = trackOwnedLocally,
+                                onBack = onBack,
+                                onToggleFavorite = onToggleFavorite,
+                                onDownload = { onRequestDownload(track) },
+                                onCancelDownload = { onCancelDownload(track) },
+                                onRetryDownload = { onRetryDownload(track) },
+                                onMore = { showMenu = true },
+                            )
                             Column(
                                 Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                                 verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
@@ -526,18 +541,18 @@ fun PlayerScreen(
                                 .padding(horizontal = 24.dp)
                         ) {
                             PlayerTopBar(
-                            palette = palette,
-                            track = track,
-                            isFavorite = isFavorite,
-                            downloadState = trackDownloadState,
-                            ownedLocally = trackOwnedLocally,
-                            onBack = onBack,
-                            onToggleFavorite = onToggleFavorite,
-                            onDownload = { onRequestDownload(track) },
-                            onCancelDownload = { onCancelDownload(track) },
-                            onRetryDownload = { onRetryDownload(track) },
-                            onMore = { showMenu = true },
-                        )
+                                palette = palette,
+                                track = track,
+                                isFavorite = isFavorite,
+                                downloadState = trackDownloadState,
+                                ownedLocally = trackOwnedLocally,
+                                onBack = onBack,
+                                onToggleFavorite = onToggleFavorite,
+                                onDownload = { onRequestDownload(track) },
+                                onCancelDownload = { onCancelDownload(track) },
+                                onRetryDownload = { onRetryDownload(track) },
+                                onMore = { showMenu = true },
+                            )
                             Spacer(Modifier.height(12.dp))
                             BoxWithConstraints(
                                 Modifier
@@ -553,6 +568,9 @@ fun PlayerScreen(
                                     reducedMotion = reducedMotion,
                                     onCollapse = onBack,
                                     onBitmapLoaded = { id, bmp -> if (id == track.id) resolvedCover = id to bmp },
+                                    onClick = openFullLyrics,
+                                    clickEnabled = canOpenFullLyrics,
+                                    clickLabel = s.lyrics,
                                 )
                             }
                             Spacer(Modifier.height(20.dp))
@@ -596,72 +614,6 @@ fun PlayerScreen(
                 }
             }
         }
-    }
-
-    if (showMenu) {
-        PlayerMenuSheet(
-            palette = palette,
-            speed = speed,
-            sleepMinutes = sleepMinutes,
-            sleepRemainingMs = sleepRemaining,
-            onSelectSpeed = { onSetSpeed(it); showMenu = false },
-            onSelectSleep = { minutes ->
-                if (minutes == 0) SleepTimer.cancel() else SleepTimer.start(minutes)
-            },
-            soundSummary = soundSummary,
-            outputSummary = outputSummary,
-            onOpenSoundEffects = { showMenu = false; showEqualizer = true },
-            onOpenAudioOutput = { showMenu = false; openOutput() },
-            onDownloadTrack = if (track.source != TrackSource.Local && !trackOwnedLocally) ({
-                showMenu = false
-                onRequestDownload(track)
-            }) else null,
-            onEditSong = { showMenu = false; editTrack = track },
-            onSearchLyrics = { showMenu = false; showLyricsSearch = true },
-            onRematch = { showMenu = false; rematch() },
-            onChooseLyricsFolder = {
-                showMenu = false
-                chooseFolder()
-            },
-            onDismiss = { showMenu = false },
-        )
-    }
-
-    if (showEqualizer) {
-        EqualizerSheet(
-            palette = palette,
-            replayGain = replayGain,
-            onDismiss = { showEqualizer = false },
-        )
-    }
-
-    if (showLyricsSearch) {
-        LyricsSearchSheet(display, palette, appliedLyrics = edit?.lyrics, onUseLyrics = { selectedLyrics ->
-            SongEdits.saveLyrics(context, track, selectedLyrics)
-            Hints.show(actions.lyricsChosen + " · " + track.title)
-            showLyricsSearch = false
-        }, onDismiss = { showLyricsSearch = false })
-    }
-
-    editTrack?.let { selected ->
-        val selectedEdit = remember(selected, revision) { SongEdits.get(context, selected) }
-        val existingLyrics = remember(selected, lyrics) {
-            if (selected.id != track.id) "" else lyrics?.let { data ->
-                if (data.timed.isEmpty()) data.plain.joinToString("\n") else Lyrics.formatTimedLrc(data.timed)
-            }.orEmpty()
-        }
-        EditSongSheet(selected, selectedEdit, existingLyrics, palette, onSave = { changed ->
-            val oldArtwork = selectedEdit?.artworkUri
-            SongEdits.save(context, selected, changed)
-            scope.launch {
-                invalidateArtwork(context, selected, oldArtwork ?: changed.artworkUri)
-                if (changed.artworkUri != null && changed.artworkUri != oldArtwork) {
-                    invalidateArtwork(context, selected, changed.artworkUri)
-                }
-                PlaybackController.refreshMetadata(selected.id)
-            }
-            editTrack = null
-        }, onDismiss = { editTrack = null })
     }
 
     val lyricsOpen = lyricsVisibility.targetState
@@ -715,45 +667,52 @@ fun PlayerScreen(
         Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = {}) })
     }
 
-    if (showLyricsWorkbench) {
-        LyricsWorkbenchSheet(
-            palette = palette,
-            origin = lyrics?.origin ?: LyricOrigin.Unknown,
-            hasAnyLyrics = lines.isNotEmpty() || !lyrics?.plain.isNullOrEmpty(),
-            hasTimedLyrics = lines.isNotEmpty(),
-            hasRomaji = Lyrics.hasRomaji(lines),
-            hasTranslation = Lyrics.hasTranslation(lines),
-            offsetMs = lyricOffsetMs,
-            onStepOffset = { delta ->
-                val next = LyricScrollPolicy.stepOffset(lyricOffsetMs, delta)
-                SongEdits.setLyricOffsetMs(context, track, next)
-                Hints.show(wb.lyricOffsetUpdated(LyricScrollPolicy.formatOffsetSeconds(next)))
-            },
-            onResetOffset = {
-                SongEdits.setLyricOffsetMs(context, track, 0L)
-                Hints.show(wb.lyricOffsetUpdated(LyricScrollPolicy.formatOffsetSeconds(0L)))
-            },
-            onSearchLyrics = { showLyricsSearch = true },
-            onImportLyrics = chooseLyrics,
-            onRematch = rematch,
-            onDismiss = { showLyricsWorkbench = false },
-        )
-    }
-
-    if (showQueue) {
-        QueueSheet(
-            palette = palette,
-            queue = queue,
-            currentIndex = currentIndex,
-            isShuffled = mode == PlayMode.Shuffle,
-            nextShuffleTitle = nextShuffleTitle,
-            listState = queueListState,
-            isPlaying = isPlaying,
-            // 选歌后不关闭弹层：用户通常要在队列里连挑几首
-            onSelect = onSelectTrack,
-            onMove = onMoveInQueue,
-            onRemove = onRemoveFromQueue,
-            onDismiss = { showQueue = false },
-        )
-    }
+    PlayerOverlays(
+        palette = palette,
+        track = track,
+        display = display,
+        edit = edit,
+        revision = revision,
+        lyrics = lyrics,
+        lines = lines,
+        lyricOffsetMs = lyricOffsetMs,
+        speed = speed,
+        sleepMinutes = sleepMinutes,
+        sleepRemainingMs = sleepRemaining,
+        soundSummary = soundSummary,
+        outputSummary = outputSummary,
+        trackOwnedLocally = trackOwnedLocally,
+        replayGain = replayGain,
+        queue = queue,
+        currentIndex = currentIndex,
+        mode = mode,
+        nextShuffleTitle = nextShuffleTitle,
+        queueListState = queueListState,
+        isPlaying = isPlaying,
+        scope = scope,
+        showMenu = showMenu,
+        onDismissMenu = { showMenu = false },
+        showEqualizer = showEqualizer,
+        onOpenEqualizer = { showEqualizer = true },
+        onDismissEqualizer = { showEqualizer = false },
+        showLyricsSearch = showLyricsSearch,
+        onOpenLyricsSearch = { showLyricsSearch = true },
+        onDismissLyricsSearch = { showLyricsSearch = false },
+        editTrack = editTrack,
+        onOpenEditTrack = { editTrack = it },
+        onDismissEditTrack = { editTrack = null },
+        showLyricsWorkbench = showLyricsWorkbench,
+        onDismissLyricsWorkbench = { showLyricsWorkbench = false },
+        showQueue = showQueue,
+        onDismissQueue = { showQueue = false },
+        onSetSpeed = onSetSpeed,
+        onOpenOutput = openOutput,
+        onRequestDownload = onRequestDownload,
+        onRematch = rematch,
+        onChooseLyrics = chooseLyrics,
+        onChooseFolder = chooseFolder,
+        onSelectTrack = onSelectTrack,
+        onMoveInQueue = onMoveInQueue,
+        onRemoveFromQueue = onRemoveFromQueue,
+    )
 }

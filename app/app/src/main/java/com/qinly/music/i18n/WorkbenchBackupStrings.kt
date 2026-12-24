@@ -79,6 +79,9 @@ internal data class WorkbenchBackupStrings(
     val backupRestoring: String,
     val backupRestoreSuccess: (playlists: Int, favorites: Int, edits: Int) -> String,
     val backupRestoreFailed: String,
+    val backupRollbackFailed: String,
+    val backupTooLarge: String,
+    val backupOverwriteStats: String,
 ) {
     fun lyricOriginLabel(origin: LyricOrigin, hasAnyLyrics: Boolean): String = when {
         !hasAnyLyrics -> lyricSourceNone
@@ -163,6 +166,9 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "正在恢复数据…",
             backupRestoreSuccess = { p, f, e -> "已恢复：$p 个歌单 · $f 首收藏 · $e 条编辑" },
             backupRestoreFailed = "恢复失败，已自动回滚至恢复前状态",
+            backupRollbackFailed = "恢复失败，部分数据可能未还原，请核对曲库并保留备份",
+            backupTooLarge = "备份超过 16 MiB，未写入文件",
+            backupOverwriteStats = "同时替换本机听歌记录，备份中没有的记录将被移除。",
         )
         ZhHantStrings -> WorkbenchBackupStrings(
             lyricWorkbenchTitle = "歌詞工作台",
@@ -234,6 +240,9 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "正在還原資料…",
             backupRestoreSuccess = { p, f, e -> "已還原：$p 個歌單 · $f 首收藏 · $e 筆編輯" },
             backupRestoreFailed = "還原失敗，已自動回滾至還原前狀態",
+            backupRollbackFailed = "還原失敗，部分資料可能未復原，請核對曲庫並保留備份",
+            backupTooLarge = "備份超過 16 MiB，未寫入檔案",
+            backupOverwriteStats = "同時取代本機聽歌記錄，備份中沒有的記錄將被移除。",
         )
         JaStrings -> WorkbenchBackupStrings(
             lyricWorkbenchTitle = "歌詞ワークベンチ",
@@ -305,6 +314,9 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "復元中…",
             backupRestoreSuccess = { p, f, e -> "復元完了：プレイリスト $p · お気に入り $f · 編集 $e" },
             backupRestoreFailed = "復元に失敗したため元の状態に戻しました",
+            backupRollbackFailed = "復元に失敗し、一部のデータが元に戻っていない可能性があります。ライブラリを確認し、バックアップを保管してください",
+            backupTooLarge = "バックアップが 16 MiB を超えたため書き込めませんでした",
+            backupOverwriteStats = "端末の再生履歴も置き換えます。バックアップにない履歴は削除されます。",
         )
         KoStrings -> WorkbenchBackupStrings(
             lyricWorkbenchTitle = "가사 워크벤치",
@@ -376,6 +388,9 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "데이터 복원 중…",
             backupRestoreSuccess = { p, f, e -> "복원 완료: 목록 $p · 좋아요 $f · 편집 $e" },
             backupRestoreFailed = "복원에 실패하여 이전 상태로 되돌렸습니다",
+            backupRollbackFailed = "복원에 실패했습니다. 일부 데이터가 복구되지 않았을 수 있으니 보관함을 확인하고 백업을 보관하세요",
+            backupTooLarge = "백업이 16 MiB를 초과하여 저장하지 않았습니다",
+            backupOverwriteStats = "기기의 청취 기록도 교체됩니다. 백업에 없는 기록은 삭제됩니다.",
         )
         EsStrings -> WorkbenchBackupStrings(
             lyricWorkbenchTitle = "Mesa de letras",
@@ -447,6 +462,9 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "Restaurando datos…",
             backupRestoreSuccess = { p, f, e -> "Restaurado: $p listas · $f favoritos · $e ediciones" },
             backupRestoreFailed = "Error al restaurar; se revirtieron los cambios",
+            backupRollbackFailed = "Falló la restauración. Revisa tu biblioteca y conserva la copia. Es posible que falten datos.",
+            backupTooLarge = "La copia supera los 16 MiB y no se ha escrito.",
+            backupOverwriteStats = "También se sustituirá el historial de escucha. Se eliminarán los registros que no estén en la copia.",
         )
         else -> WorkbenchBackupStrings(
             lyricWorkbenchTitle = "Lyrics workbench",
@@ -518,5 +536,8 @@ internal val AppStrings.wbUi: WorkbenchBackupStrings
             backupRestoring = "Restoring data…",
             backupRestoreSuccess = { p, f, e -> "Restored $p playlists · $f favorites · $e edits" },
             backupRestoreFailed = "Restore failed; previous state restored",
+            backupRollbackFailed = "Restore failed. Some data may be missing. Check your library and keep the backup.",
+            backupTooLarge = "Backup exceeds 16 MiB. No data was written.",
+            backupOverwriteStats = "Listening history will also be replaced. Entries missing from the backup will be removed.",
         )
     }

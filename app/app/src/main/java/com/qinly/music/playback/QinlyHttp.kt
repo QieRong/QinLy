@@ -8,10 +8,14 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLConnection
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
@@ -132,27 +136,141 @@ internal object QinlyHttp {
         return null
     }
 
-    /** 判断主机名或 IP 字面量是否指向本机、链路本地或 RFC1918 私网地址。 */
+    /** 判断主机名或 IP 字面量是否指向本机、链路本地或 RFC1918 私网地址（纯字面量，不触发网络 DNS）。 */
     internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
-        val host = rawHost.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        val cleaned = rawHost.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        val host = cleaned.substringBefore('%')
         if (host.isEmpty()) return true
         if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
-        if (host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::") return true
-        if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return true
+        if (host.contains(':')) {
+            return isPrivateOrLoopbackIpv6Literal(host)
+        }
         val parts = host.split('.')
         if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-            val a = parts[0].toInt()
-            val b = parts[1].toInt()
-            return when {
-                a == 0 || a == 10 || a == 127 -> true
-                a == 169 && b == 254 -> true
-                a == 172 && b in 16..31 -> true
-                a == 192 && b == 168 -> true
-                a == 100 && b in 64..127 -> true
-                else -> false
+            return isPrivateIpv4(parts[0].toInt(), parts[1].toInt())
+        }
+        return false
+    }
+
+    private fun isPrivateIpv4(a: Int, b: Int): Boolean = when {
+        a == 0 || a == 10 || a == 127 -> true
+        a == 169 && b == 254 -> true
+        a == 172 && b in 16..31 -> true
+        a == 192 && b == 168 -> true
+        a == 100 && b in 64..127 -> true
+        a in 224..255 -> true
+        else -> false
+    }
+
+    private fun isPrivateOrLoopbackIpv6Literal(host: String): Boolean {
+        if (host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::" || host == "0:0:0:0:0:0:0:0") return true
+        val firstHextet = host.substringBefore(':').toIntOrNull(16)
+        if (firstHextet != null) {
+            if ((firstHextet and 0xFE00) == 0xFC00) return true // fc00::/7 ULA
+            if ((firstHextet and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+            if ((firstHextet and 0xFF00) == 0xFF00) return true // ff00::/8 multicast
+        }
+        // 处理 IPv4-mapped IPv6（::ffff:127.0.0.1 / 0:0:0:0:0:ffff:10.0.0.1 / ::ffff:7f00:1 等）
+        val mappedPrefix = when {
+            host.startsWith("::ffff:") -> host.removePrefix("::ffff:")
+            host.startsWith("0:0:0:0:0:ffff:") -> host.removePrefix("0:0:0:0:0:ffff:")
+            else -> null
+        }
+        if (mappedPrefix != null) {
+            if (mappedPrefix.contains('.')) {
+                val parts = mappedPrefix.split('.')
+                if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+                    return isPrivateIpv4(parts[0].toInt(), parts[1].toInt())
+                }
+            } else {
+                val hexParts = mappedPrefix.split(':')
+                if (hexParts.size == 2) {
+                    val hi = hexParts[0].toIntOrNull(16)
+                    val lo = hexParts[1].toIntOrNull(16)
+                    if (hi != null && lo != null && hi in 0..0xFFFF && lo in 0..0xFFFF) {
+                        val a = (hi ushr 8) and 0xFF
+                        val b = hi and 0xFF
+                        return isPrivateIpv4(a, b)
+                    }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    /** 校验已解析的 InetAddress 是否指向环回、私网、链路本地、CGNAT 或 IPv4-mapped 私网地址。 */
+    internal fun isPrivateOrLoopbackAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress ||
+            address.isAnyLocalAddress ||
+            address.isLinkLocalAddress ||
+            address.isSiteLocalAddress ||
+            address.isMulticastAddress
+        ) {
+            return true
+        }
+        val bytes = address.address
+        if (address is Inet4Address && bytes.size == 4) {
+            return isPrivateIpv4(bytes[0].toInt() and 0xFF, bytes[1].toInt() and 0xFF)
+        }
+        if (address is Inet6Address && bytes.size == 16) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if ((b0 and 0xFE) == 0xFC) return true // fc00::/7
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10
+            var isV4Mapped = true
+            for (i in 0 until 10) {
+                if (bytes[i].toInt() != 0) {
+                    isV4Mapped = false
+                    break
+                }
+            }
+            if (isV4Mapped && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF) {
+                return isPrivateIpv4(bytes[12].toInt() and 0xFF, bytes[13].toInt() and 0xFF)
             }
         }
         return false
+    }
+
+    /**
+     * IO 建连前 DNS 解析 IP 校验：拦截 DNS 重绑定或域名解析指向 127.0.0.1 / 10.x / 192.168.x / fc00::/7 等地址。
+     * 支持注入 [dnsResolver] 便于离线纯 JVM 单测。
+     */
+    internal fun resolveAndValidateHost(
+        host: String,
+        allowPrivateHosts: Boolean = false,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    ): HttpErrorKind? {
+        if (com.qinly.music.data.AppPrefs.networkDisabled) return HttpErrorKind.Network
+        if (allowPrivateHosts) return null
+        val cleaned = host.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        if (cleaned.isEmpty()) return HttpErrorKind.RedirectBlocked
+        if (isPrivateOrLoopbackHost(cleaned)) return HttpErrorKind.PrivateHostBlocked
+        val resolved = try {
+            dnsResolver(cleaned)
+        } catch (_: UnknownHostException) {
+            return HttpErrorKind.Network
+        } catch (_: SecurityException) {
+            return HttpErrorKind.PrivateHostBlocked
+        } catch (_: IllegalArgumentException) {
+            return HttpErrorKind.RedirectBlocked
+        }
+        if (com.qinly.music.data.AppPrefs.networkDisabled || resolved.isEmpty()) return HttpErrorKind.Network
+        if (resolved.any(::isPrivateOrLoopbackAddress)) return HttpErrorKind.PrivateHostBlocked
+        return null
+    }
+
+    /** 组合校验单跳 URL 字面量与 IO 建连前 DNS 解析 IP（供非 QinlyHttp 轻量网络路径复用）。 */
+    internal fun validateAndResolveUrl(
+        rawUrl: String,
+        allowHttp: Boolean = true,
+        allowPrivateHosts: Boolean = false,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    ): HttpErrorKind? {
+        val literalErr = validateUrl(rawUrl, allowHttp = allowHttp, allowPrivateHosts = allowPrivateHosts)
+        if (literalErr != null) return literalErr
+        val host = runCatching { URI(rawUrl.trim()).host.orEmpty() }.getOrDefault("")
+        return resolveAndValidateHost(host, allowPrivateHosts = allowPrivateHosts, dnsResolver = dnsResolver)
     }
 
     /** 根据当前主机与跳转目标主机，计算跨主机重定向后应保留的请求头（剥离敏感凭据）。 */
@@ -163,6 +281,28 @@ internal object QinlyHttp {
     ): Map<String, String> {
         if (initialHost.equals(targetHost, ignoreCase = true)) return headers
         return headers.filterKeys { it.lowercase(Locale.ROOT) !in sensitiveHeaders }
+    }
+
+    /** 已在 IO 线程的同步目录请求复用桥的纯 HTTP 传输，不创建脚本环境。 */
+    internal fun requestTextBlocking(
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Int = 8_000,
+        followRedirects: Boolean = true,
+        body: ByteArray? = null,
+        maxBytes: Int = 1024 * 1024,
+        open: (URL) -> URLConnection = URL::openConnection,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    ): String? {
+        val result = LxHttpBridge.executeStructured(
+            LxHttpRequest(
+                url, method = if (body == null) "GET" else "POST",
+                timeoutMs = timeoutMs, headers = headers, bodyBytes = body,
+                followMax = if (followRedirects) MAX_REDIRECT_HOPS else 0,
+            ),
+            open = open, dnsResolver = dnsResolver, maxBytes = maxBytes,
+        )
+        return result.raw.takeIf { result.error == null && result.statusCode in 200..299 }
     }
 
     suspend fun getText(
@@ -177,6 +317,7 @@ internal object QinlyHttp {
         retryOnce: Boolean = true,
         breaker: HostCircuitBreaker? = null,
         open: (URL) -> URLConnection = URL::openConnection,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
     ): HttpOutcome<String> {
         val bytesOutcome = getBytes(
             url = url,
@@ -190,6 +331,7 @@ internal object QinlyHttp {
             retryOnce = retryOnce,
             breaker = breaker,
             open = open,
+            dnsResolver = dnsResolver,
         )
         return when (bytesOutcome) {
             is HttpOutcome.Ok -> HttpOutcome.Ok(
@@ -214,6 +356,7 @@ internal object QinlyHttp {
         retryOnce: Boolean = true,
         breaker: HostCircuitBreaker? = null,
         open: (URL) -> URLConnection = URL::openConnection,
+        dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
     ): HttpOutcome<ByteArray> = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         val initialErr = validateUrl(url, allowHttp = allowHttp, allowPrivateHosts = allowPrivateHosts)
@@ -240,6 +383,7 @@ internal object QinlyHttp {
                 allowPrivateHosts = allowPrivateHosts,
                 startMs = startMs,
                 open = open,
+                dnsResolver = dnsResolver,
             )
             when (result) {
                 is HttpOutcome.Ok -> {
@@ -277,6 +421,7 @@ internal object QinlyHttp {
         allowPrivateHosts: Boolean,
         startMs: Long,
         open: (URL) -> URLConnection,
+        dnsResolver: (String) -> Array<InetAddress>,
     ): HttpOutcome<ByteArray> {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECT_HOPS) {
@@ -286,6 +431,14 @@ internal object QinlyHttp {
                 return HttpOutcome.Failure(err, elapsedMs = System.currentTimeMillis() - startMs)
             }
             val parsedUrl = URL(currentUrl)
+            val dnsErr = resolveAndValidateHost(
+                host = parsedUrl.host,
+                allowPrivateHosts = allowPrivateHosts,
+                dnsResolver = dnsResolver,
+            )
+            if (dnsErr != null) {
+                return HttpOutcome.Failure(dnsErr, elapsedMs = System.currentTimeMillis() - startMs)
+            }
             val hopHeaders = headersForHop(initialHost, parsedUrl.host, headers)
             var conn: HttpURLConnection? = null
             try {

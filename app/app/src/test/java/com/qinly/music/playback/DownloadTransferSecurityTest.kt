@@ -11,10 +11,15 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import kotlin.io.path.createTempDirectory
 
 class DownloadTransferSecurityTest {
+
+    private val publicDns: (String) -> Array<InetAddress> = {
+        arrayOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+    }
 
     private class FakeHttpConnection(
         url: URL,
@@ -52,11 +57,24 @@ class DownloadTransferSecurityTest {
     @Test
     fun qinlyHttpValidatesSchemeAndBlocksPrivateHosts() {
         assertNull(QinlyHttp.validateUrl("https://example.com/api", allowHttp = false, allowPrivateHosts = false))
+        assertNull(QinlyHttp.validateUrl("https://fc2.com/video", allowHttp = false, allowPrivateHosts = false))
+        assertNull(QinlyHttp.validateUrl("https://fdroid.org/repo", allowHttp = false, allowPrivateHosts = false))
         assertEquals(HttpErrorKind.RedirectBlocked, QinlyHttp.validateUrl("http://example.com/api", allowHttp = false, allowPrivateHosts = false))
         assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("https://127.0.0.1/api", allowHttp = true, allowPrivateHosts = false))
         assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://192.168.1.1/a.mp3", allowHttp = true, allowPrivateHosts = false))
         assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://localhost:8080/a", allowHttp = true, allowPrivateHosts = false))
+        assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://[::ffff:127.0.0.1]/a", allowHttp = true, allowPrivateHosts = false))
+        assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://[::ffff:10.0.0.1]/a", allowHttp = true, allowPrivateHosts = false))
+        assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://[::ffff:c0a8:101]/a", allowHttp = true, allowPrivateHosts = false))
+        assertEquals(HttpErrorKind.PrivateHostBlocked, QinlyHttp.validateUrl("http://[fc00::1]/a", allowHttp = true, allowPrivateHosts = false))
         assertNull(QinlyHttp.validateUrl("http://127.0.0.1/a.mp3", allowHttp = true, allowPrivateHosts = true))
+        // 建连前 DNS 解析到私网 IP 必须拦截
+        val dnsPrivate = QinlyHttp.resolveAndValidateHost(
+            host = "rebind.example.com",
+            allowPrivateHosts = false,
+            dnsResolver = { arrayOf(InetAddress.getByAddress(byteArrayOf(10, 0, 0, 5))) },
+        )
+        assertEquals(HttpErrorKind.PrivateHostBlocked, dnsPrivate)
     }
 
     @Test
@@ -88,6 +106,7 @@ class DownloadTransferSecurityTest {
                 part = part,
                 maxBytes = 100L,
                 allowPrivateHosts = false,
+                dnsResolver = publicDns,
                 open = { url -> FakeHttpConnection(url, 200, ByteArray(256) { 0x55 }, reportLength = -1L) },
             )
             assertFalse(res.ok)
@@ -107,6 +126,7 @@ class DownloadTransferSecurityTest {
                 url = "https://cdn.example.com/start.mp3",
                 part = part,
                 allowPrivateHosts = false,
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpConnection(url, 302, headers = mapOf("Location" to "http://127.0.0.1/secret.mp3"))
                 },
@@ -119,6 +139,7 @@ class DownloadTransferSecurityTest {
                 part = part,
                 maxRedirects = 2,
                 allowPrivateHosts = false,
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpConnection(url, 302, headers = mapOf("Location" to "https://cdn.example.com/next"))
                 },
@@ -140,6 +161,7 @@ class DownloadTransferSecurityTest {
                 part = part,
                 maxDurationMs = 25L,
                 allowPrivateHosts = false,
+                dnsResolver = publicDns,
                 open = { url -> FakeHttpConnection(url, 200, ByteArray(128), delayPerReadMs = 20L) },
             )
             assertFalse(res.ok)
@@ -172,12 +194,27 @@ class DownloadTransferSecurityTest {
             val redirectPrivate = DownloadTransfer.fetchResult(
                 url = "https://cdn.example.com/start.mp3",
                 part = part,
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpConnection(url, 302, headers = mapOf("Location" to "http://192.168.1.2/leak.mp3"))
                 },
             )
             assertFalse("自定义连接工厂下默认仍须拦截重定向至私网", redirectPrivate.ok)
             assertEquals(TransferFailure.InvalidRedirect, redirectPrivate.failure)
+
+            var dnsOpened = false
+            val dnsPrivate = DownloadTransfer.fetchResult(
+                url = "https://rebind.example.com/file.mp3",
+                part = part,
+                dnsResolver = { arrayOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) },
+                open = { url ->
+                    dnsOpened = true
+                    FakeHttpConnection(url, 200, ByteArray(16))
+                },
+            )
+            assertFalse("DNS 解析到环回地址必须被拦截", dnsPrivate.ok)
+            assertEquals(TransferFailure.InvalidRedirect, dnsPrivate.failure)
+            assertFalse("DNS 私网拦截前绝不可打开连接", dnsOpened)
         } finally {
             dir.deleteRecursively()
         }

@@ -46,6 +46,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -64,6 +65,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.BackupManager
+import com.qinly.music.data.BackupTooLarge
 import com.qinly.music.data.BackupMatchPreview
 import com.qinly.music.data.BackupParseResult
 import com.qinly.music.data.BackupPayload
@@ -71,7 +73,9 @@ import com.qinly.music.data.RestoreStrategy
 import com.qinly.music.data.SongEdits
 import com.qinly.music.data.UserPlaylists
 import com.qinly.music.i18n.LocalStrings
+import com.qinly.music.i18n.listeningStats
 import com.qinly.music.i18n.wbUi
+import com.qinly.music.qinlyContainer
 import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.LocalAudioCatalog
@@ -91,7 +95,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val MAX_BACKUP_FILE_BYTES = 16 * 1024 * 1024
+private const val MAX_BACKUP_FILE_BYTES = BackupManager.FILE_LIMIT
 
 /**
  * 「数据备份与恢复」独立二级页面：
@@ -108,6 +112,7 @@ internal fun BackupRestoreScreen(
 ) {
     val s = LocalStrings.current
     val wb = s.wbUi
+    val ls = s.listeningStats
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val catalog = LocalAudioCatalog.current
@@ -117,6 +122,11 @@ internal fun BackupRestoreScreen(
     val favorites by remember(context) { AppPrefs.favoritesFlow(context) }.collectAsState()
     val editRevision by SongEdits.revision.collectAsState()
     val (editsCount, offsetsCount) = remember(context, editRevision) { SongEdits.counts(context) }
+    val statsStore = remember(context) { context.qinlyContainer().listeningStatsStore }
+    val statsRevision by statsStore.revision.collectAsState()
+    val statsCount by produceState(initialValue = 0, statsStore, statsRevision) {
+        value = withContext(Dispatchers.IO) { statsStore.readAll().size }
+    }
     val playlistTrackCount = remember(playlists) { playlists.sumOf { it.tracks.size } }
     var lastExportMs by remember(context) { mutableLongStateOf(AppPrefs.lastBackupExportMs(context)) }
 
@@ -131,26 +141,26 @@ internal fun BackupRestoreScreen(
         if (uri == null || exporting) return@rememberLauncherForActivityResult
         exporting = true
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                try {
+            try {
+                val (time, count) = withContext(Dispatchers.IO) {
                     val payload = BackupManager.capture(context, localTracks)
-                    val json = BackupManager.encode(payload, pretty = true)
-                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
-                        out.flush()
-                    } ?: return@withContext false
+                    BackupManager.writeLimited(payload) {
+                        checkNotNull(context.contentResolver.openOutputStream(uri, "wt"))
+                    }
                     AppPrefs.setLastBackupExportMs(context, payload.exportedAtMs)
-                    lastExportMs = payload.exportedAtMs
-                    true
-                } catch (_: Exception) {
-                    false
+                    payload.exportedAtMs to payload.listeningRecords.size
                 }
+                lastExportMs = time
+                Hints.show("${wb.backupExportSuccess} · ${ls.backupStatsCount(count)}")
+            } catch (_: BackupTooLarge) {
+                Hints.show(wb.backupTooLarge, tone = HintTone.Error)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Hints.show(wb.backupExportFailed, tone = HintTone.Error)
+            } finally {
+                exporting = false
             }
-            exporting = false
-            Hints.show(
-                if (ok) wb.backupExportSuccess else wb.backupExportFailed,
-                tone = if (ok) HintTone.Info else HintTone.Error,
-            )
         }
     }
 
@@ -248,6 +258,8 @@ internal fun BackupRestoreScreen(
                 OverviewRow(wb.backupEditsCount(editsCount), palette)
                 Hairline(palette)
                 OverviewRow(wb.backupOffsetsCount(offsetsCount), palette)
+                Hairline(palette)
+                OverviewRow(ls.backupStatsCount(statsCount), palette)
                 Hairline(palette)
                 Text(
                     text = wb.backupExcludedNote,
@@ -357,7 +369,8 @@ internal fun BackupRestoreScreen(
                     if (outcome.ok) {
                         Hints.show(wb.backupRestoreSuccess(outcome.playlistsCount, outcome.favoritesCount, outcome.editsCount))
                     } else {
-                        Hints.show(wb.backupRestoreFailed, tone = HintTone.Error)
+                        val message = if (outcome.rollbackFailed) wb.backupRollbackFailed else wb.backupRestoreFailed
+                        Hints.show(message, tone = HintTone.Error)
                     }
                 }
             },
@@ -436,6 +449,7 @@ private fun RestorePreviewBody(
 ) {
     val s = LocalStrings.current
     val wb = s.wbUi
+    val ls = s.listeningStats
     var strategy by remember { mutableStateOf(RestoreStrategy.Merge) }
     val playlistTracks = payload.playlists.sumOf { it.tracks.size }
 
@@ -478,6 +492,9 @@ private fun RestorePreviewBody(
                 Text(wb.backupPlaylistsCount(payload.playlists.size, playlistTracks), style = AppTypography.bodyMedium, color = palette.onBackground)
                 Text(wb.backupFavoritesCount(payload.favoriteIds.size), style = AppTypography.bodyMedium, color = palette.onBackground)
                 Text(wb.backupEditsCount(payload.songEdits.size), style = AppTypography.bodyMedium, color = palette.onBackground)
+                if (payload.hasListeningRecords) {
+                    Text(ls.backupStatsCount(payload.listeningRecords.size), style = AppTypography.bodyMedium, color = palette.onBackground)
+                }
                 if (matchPreview.totalLocalTracks > 0) {
                     Text(
                         wb.backupPreviewMatchedLocal(matchPreview.matchedLocalTracks, matchPreview.totalLocalTracks),
@@ -507,7 +524,11 @@ private fun RestorePreviewBody(
             )
             StrategyOptionCard(
                 title = wb.backupStrategyOverwriteTitle,
-                desc = wb.backupStrategyOverwriteDesc,
+                desc = if (payload.hasListeningRecords) {
+                    listOf(wb.backupStrategyOverwriteDesc, wb.backupOverwriteStats).joinToString("\n")
+                } else {
+                    wb.backupStrategyOverwriteDesc
+                },
                 selected = strategy == RestoreStrategy.Overwrite,
                 palette = palette,
                 onClick = { strategy = RestoreStrategy.Overwrite },

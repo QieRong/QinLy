@@ -11,6 +11,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.nio.file.Files
 
@@ -19,6 +20,10 @@ import java.nio.file.Files
  * 与酷我 `/nf/` 占位直链拦截回落 128kmp3。
  */
 class DownloadTransferLengthVerificationTest {
+
+    private val publicDns: (String) -> Array<InetAddress> = {
+        arrayOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+    }
 
     private class FakeHttpURLConnection(
         url: URL,
@@ -63,6 +68,7 @@ class DownloadTransferLengthVerificationTest {
                 userAgent = "QinlyTest/1.0",
                 networkAllowed = { true },
                 onProgress = {},
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpURLConnection(
                         url = url,
@@ -98,6 +104,7 @@ class DownloadTransferLengthVerificationTest {
                 userAgent = "QinlyTest/1.0",
                 networkAllowed = { true },
                 onProgress = {},
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpURLConnection(
                         url = url,
@@ -136,6 +143,7 @@ class DownloadTransferLengthVerificationTest {
                 userAgent = "QinlyTest/1.0",
                 networkAllowed = { true },
                 onProgress = {},
+                dnsResolver = publicDns,
                 open = { url ->
                     FakeHttpURLConnection(
                         url = url,
@@ -179,6 +187,7 @@ class DownloadTransferLengthVerificationTest {
                 userAgent = "QinlyTest/1.0",
                 networkAllowed = { true },
                 onProgress = {},
+                dnsResolver = publicDns,
                 open = { url ->
                     attempt += 1
                     if (attempt == 1) {

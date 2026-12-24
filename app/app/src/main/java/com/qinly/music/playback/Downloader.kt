@@ -36,8 +36,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.URL
-import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -103,14 +101,6 @@ object Downloader {
         ) : Event
     }
 
-    private data class PendingRequest(
-        val track: Track,
-        val downloadFrom: Track,
-        val quality: Quality,
-        val allowCrossFallback: Boolean = false,
-        val targetSourceId: String? = null,
-    )
-
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 32)
     val events: SharedFlow<Event> = _events.asSharedFlow()
 
@@ -141,11 +131,7 @@ object Downloader {
                         if (rec.taskId !in taskMap) {
                             taskMap[rec.taskId] = rec
                             if (rec.phase == Phase.Failed) {
-                                lastRequests[rec.taskId] = PendingRequest(
-                                    rec.track, rec.downloadFrom, rec.quality,
-                                    allowCrossFallback = rec.allowCrossFallback,
-                                    targetSourceId = rec.targetSourceId,
-                                )
+                                lastRequests[rec.taskId] = rec.retryRequest()
                             }
                             if (rec.taskId !in _states.value) {
                                 _states.update { it + (rec.taskId to rec.toState()) }
@@ -282,13 +268,7 @@ object Downloader {
     }
 
     fun retry(context: Context, trackId: String): Boolean = synchronized(jobs) {
-        val req = lastRequests[trackId] ?: taskMap[trackId]?.let {
-            PendingRequest(
-                it.track, it.downloadFrom, it.quality,
-                allowCrossFallback = it.allowCrossFallback,
-                targetSourceId = it.targetSourceId,
-            )
-        } ?: return@synchronized false
+        val req = lastRequests[trackId] ?: taskMap[trackId]?.retryRequest() ?: return@synchronized false
         enqueue(context, req.track, req.downloadFrom, req.quality, req.allowCrossFallback, req.targetSourceId)
     }
 
@@ -327,13 +307,14 @@ object Downloader {
         Unit
     }
 
-    fun clearDone(context: Context) = synchronized(jobs) {
+    fun clearDone(context: Context): Boolean = synchronized(jobs) {
         if (storeFileRef == null) storeFileRef = DownloadTaskStore.storeFile(context)
         val doneIds = taskMap.values.filter { it.phase == Phase.Done }.mapTo(hashSetOf()) { it.taskId }
-        if (doneIds.isEmpty()) return@synchronized
+        if (doneIds.isEmpty()) return@synchronized false
         doneIds.forEach { taskMap.remove(it) }
         _states.update { it - doneIds }
         publishTasksLocked(persist = true)
+        true
     }
 
     private fun downloadPart(
@@ -342,16 +323,7 @@ object Downloader {
         downloadFrom: Track,
         quality: Quality = DEFAULT_QUALITY,
         targetSourceId: String? = null,
-    ): File {
-        val baseKey = if (track.source == TrackSource.Kuwo && track.id == downloadFrom.id && targetSourceId == null) {
-            track.id.replace(':', '-')
-        } else {
-            val raw = "${track.id}\n${downloadFrom.id}\n${targetSourceId.orEmpty()}"
-            MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
-        }
-        val key = if (quality == DEFAULT_QUALITY) baseKey else "$baseKey-${quality.name.lowercase(Locale.ROOT)}"
-        return File(File(context.cacheDir, "download"), "$key.part")
-    }
+    ): File = File(File(context.cacheDir, "download"), partFileName(track, downloadFrom, quality, targetSourceId))
 
     private fun wifiNetwork(context: Context): Network? {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -364,9 +336,16 @@ object Downloader {
     private fun canUseNetwork(context: Context): Boolean =
         !AppPrefs.wifiDownloadsOnly(context) || wifiNetwork(context) != null
 
-    private fun openTransfer(context: Context, url: URL) =
-        if (!AppPrefs.wifiDownloadsOnly(context)) url.openConnection()
-        else (wifiNetwork(context) ?: throw IOException(WIFI_REQUIRED)).openConnection(url)
+    private fun openTransfer(context: Context, url: URL): java.net.URLConnection {
+        if (AppPrefs.offlineOnly(context)) throw IOException(NETWORK_FAILED)
+        if (!AppPrefs.wifiDownloadsOnly(context)) return url.openConnection()
+        val wifi = wifiNetwork(context) ?: throw IOException(WIFI_REQUIRED)
+        // 绑定网络有自己的 DNS；与实际打开连接的 Network 保持一致。
+        if (QinlyHttp.resolveAndValidateHost(url.host, dnsResolver = wifi::getAllByName) != null) {
+            throw IOException(REDIRECT_BLOCKED)
+        }
+        return wifi.openConnection(url)
+    }
 
     private fun hasEnoughDiskSpace(dir: File, expectedBytes: Long = -1L): Boolean {
         return try {
@@ -437,7 +416,7 @@ object Downloader {
                 val targetCfg = sel.activeSearchSources.firstOrNull { it.id == targetSourceId }
                 val originCfg = OnlineMusicSources.sourceOfTrack(sel, downloadFrom)
                 when {
-                    targetCfg == null -> downloadFrom
+                    targetCfg == null -> null
                     originCfg?.id == targetCfg.id -> downloadFrom
                     else -> OnlineMusicSources.findSameTrackInSource(targetCfg, track, sel.activeLxSource)
                 }
@@ -638,11 +617,8 @@ object Downloader {
         null
     }
 
-    internal fun fileName(track: Track, container: AudioContainer = AudioContainer.MP3): String {
-        val base = track.artist.ifBlank { "未知艺人" } + " - " + track.title
-        val safe = base.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
-        return (if (safe.length > 100) safe.take(100) else safe) + container.extension
-    }
+    internal fun fileName(track: Track, container: AudioContainer = AudioContainer.MP3): String =
+        taggedFileName(track, container)
 
     private fun set(id: String, phase: Phase, progress: Float, persist: Boolean) {
         synchronized(jobs) {
@@ -710,33 +686,33 @@ object Downloader {
         message: String,
         downloadFrom: Track = track,
         quality: Quality = DEFAULT_QUALITY,
-        allowCrossFallback: Boolean = true,
+        allowCrossFallback: Boolean = false,
         targetSourceId: String? = null,
     ) {
         synchronized(jobs) {
             if (jobs[track.id]?.isCancelled == true) return
-            val existingReq = lastRequests[track.id]
-            val keptTarget = targetSourceId ?: existingReq?.targetSourceId
-            val keptCross = if (keptTarget != null) false else allowCrossFallback
-            lastRequests[track.id] = PendingRequest(track, downloadFrom, quality, keptCross, keptTarget)
+            val existing = taskMap[track.id]
+            val request = retryAfterFailure(
+                lastRequests[track.id], existing, PendingRequest(track, downloadFrom, quality, allowCrossFallback, targetSourceId),
+            )
+            lastRequests[track.id] = request
             _states.update { map ->
                 val st = map[track.id] ?: State(track.id, Phase.Failed)
                 map + (track.id to st.copy(phase = Phase.Failed, message = message, retryable = true))
             }
-            val existing = taskMap[track.id]
             taskMap[track.id] = (existing ?: DownloadTaskRecord(
                 taskId = track.id,
                 track = track,
                 downloadFrom = downloadFrom,
                 quality = quality,
                 phase = Phase.Failed,
-                allowCrossFallback = keptCross,
-                targetSourceId = keptTarget,
+                allowCrossFallback = request.allowCrossFallback,
+                targetSourceId = request.targetSourceId,
             )).copy(
                 phase = Phase.Failed,
                 errorCode = message,
-                allowCrossFallback = keptCross,
-                targetSourceId = keptTarget,
+                allowCrossFallback = request.allowCrossFallback,
+                targetSourceId = request.targetSourceId,
                 updatedAtMs = System.currentTimeMillis(),
             )
             publishTasksLocked(persist = true)

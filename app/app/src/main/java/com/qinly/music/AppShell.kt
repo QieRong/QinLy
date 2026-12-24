@@ -79,6 +79,7 @@ import com.qinly.music.ui.screens.BackupRestoreScreen
 import com.qinly.music.ui.screens.DownloadsScreen
 import com.qinly.music.ui.screens.FavoritesScreen
 import com.qinly.music.ui.screens.LibraryScreen
+import com.qinly.music.ui.screens.ListeningReviewScreen
 import com.qinly.music.ui.screens.LocalScreen
 import com.qinly.music.ui.screens.MusicSourcesScreen
 import com.qinly.music.ui.screens.PlayerScreen
@@ -89,76 +90,6 @@ import com.qinly.music.ui.screens.SettingsScreen
 import com.qinly.music.ui.theme.Palette
 import com.qinly.music.ui.theme.ThemeMode
 import kotlinx.coroutines.launch
-
-/** 这次切页是怎么发生的：决定转场方向，避免前进和后退看起来一样。 */
-enum class NavMotion { Tab, Push, Pop }
-
-/** 页面路由。真实项目换成 Navigation-Compose，这里为了少依赖用状态机。 */
-sealed interface Route {
-    data class Playlist(val id: String) : Route
-    data object Player : Route
-    data object Search : Route
-    data object Library : Route
-    data object Settings : Route
-    data object MusicSources : Route
-    data object Downloads : Route
-    data object Backup : Route
-    data object Local : Route
-    data object Recent : Route
-    data object Added : Route
-    data object Favorites : Route
-}
-
-/** 只保存路由和歌单 ID，队列、搜索结果和曲库由原来的持有者负责。 */
-internal val routeStackSaver = androidx.compose.runtime.saveable.listSaver<
-    androidx.compose.runtime.snapshots.SnapshotStateList<Route>, String
->(
-    save = { stack -> stack.map { route ->
-        when (route) {
-            Route.Local -> "local"
-            Route.Library -> "library"
-            Route.Search -> "search"
-            Route.Player -> "player"
-            Route.Favorites -> "favorites"
-            Route.Added -> "added"
-            Route.Recent -> "recent"
-            Route.Settings -> "settings"
-            Route.MusicSources -> "sources"
-            Route.Downloads -> "downloads"
-            Route.Backup -> "backup"
-            is Route.Playlist -> "playlist/" + route.id
-        }
-    } },
-    restore = { names ->
-        androidx.compose.runtime.mutableStateListOf<Route>().apply {
-            for (name in names) {
-                val route = when (name) {
-                    "local" -> Route.Local
-                    "library" -> Route.Library
-                    "search" -> Route.Search
-                    "player" -> Route.Player
-                    "favorites" -> Route.Favorites
-                    "added" -> Route.Added
-                    "recent" -> Route.Recent
-                    "settings" -> Route.Settings
-                    "sources" -> Route.MusicSources
-                    "downloads" -> Route.Downloads
-                    "backup" -> Route.Backup
-                    else -> if (name.startsWith("playlist/")) Route.Playlist(name.substringAfter('/')) else break
-                }
-                add(route)
-            }
-            if (isEmpty()) add(Route.Local)
-        }
-    },
-)
-
-private val Route.tab: Tab
-    get() = when (this) {
-        Route.Search -> Tab.Search
-        Route.Library, Route.Recent, Route.Added, is Route.Playlist, Route.Favorites, Route.Settings, Route.MusicSources, Route.Downloads, Route.Backup -> Tab.Profile
-        else -> Tab.Local
-    }
 
 @Composable
 internal fun AppShell(
@@ -261,7 +192,11 @@ internal fun AppShell(
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
     val metrics = rememberWindowMetrics(maxWidth, maxHeight)
-    val chrome = lastPage != Route.Settings && lastPage != Route.MusicSources && lastPage != Route.Backup && showPlayer
+    val chrome = lastPage != Route.Settings &&
+        lastPage != Route.MusicSources &&
+        lastPage != Route.Backup &&
+        lastPage != Route.ListeningReview &&
+        showPlayer
     // 平板宽屏在设置与音源页同样保留左侧 NavigationRail（S5），保持空间连续性。
     val rail = showPlayer && metrics.showRail
     val sidePlayer = chrome && metrics.showSidePlayer
@@ -451,22 +386,6 @@ private data class GlobalDownloadSheet(
     val onCommitted: () -> Unit,
 )
 
-/** 同一页面快速连点只启动一次播放，换模式或更换筛选结果可以立即执行。 */
-internal class QueueStartGate {
-    private var previous: List<Track>? = null
-    private var shuffled = false
-    private var lastTap = 0L
-
-    fun allow(tracks: List<Track>, shuffle: Boolean, nowMs: Long = android.os.SystemClock.elapsedRealtime()): Boolean {
-        if (tracks.isEmpty()) return false
-        val repeated = nowMs - lastTap < 350L && shuffled == shuffle && previous == tracks
-        previous = tracks
-        shuffled = shuffle
-        lastTap = nowMs
-        return !repeated
-    }
-}
-
 /** 一个 route 对应一个页面。抽出来是为了手势时能同时画两层。 */
 @Composable
 private fun PageContent(
@@ -639,6 +558,7 @@ private fun PageContent(
             onOpenFavorites = { onNavigate(Route.Favorites) },
             onRecent = { onNavigate(Route.Recent) }, onAdded = { onNavigate(Route.Added) },
             onOpenDownloads = { onNavigate(Route.Downloads) },
+            onOpenListeningReview = { onNavigate(Route.ListeningReview) },
             onOpenSettings = { onNavigate(Route.Settings) },
             onCreate = { name ->
                 updatePlaylist(name.trim(), name, actions.playlistCreated) {
@@ -692,12 +612,18 @@ private fun PageContent(
             palette = palette,
             onBack = onBack,
             onPlayTrack = onPlay,
+            onFilesDeleted = PlaybackController::removeFiles,
         )
         Route.Backup -> BackupRestoreScreen(
             palette = palette,
             onBack = onBack,
             onApplyTheme = onSelectTheme,
             onApplyLang = onSelectLang,
+        )
+        Route.ListeningReview -> ListeningReviewScreen(
+            palette = palette,
+            onBack = onBack,
+            onOpenLocal = { onNavigate(Route.Local) },
         )
         is Route.Player -> {
             val queue = playback.displayQueue()

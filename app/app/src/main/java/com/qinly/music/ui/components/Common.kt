@@ -10,6 +10,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -48,6 +49,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.Palette
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.rememberReducedMotion
@@ -181,7 +183,7 @@ fun LineIcon(
 }
 
 /**
- * 可点图标按钮：图标 24dp，触控区 48dp。
+ * 可点图标按钮：图标 24dp，触控区 48dp（AGENTS.md §3 触控目标）。
  * 带无障碍名称——独立的图标按钮不能没有 contentDescription。
  */
 @Composable
@@ -229,7 +231,7 @@ internal val StringListSaver: Saver<List<String>, Any> = listSaver(
     restore = { it.toList() },
 )
 
-/** 圆角半径 0 的封面块，用渐变代替图片。size 为 null 时由外部 modifier 定尺寸。 */
+/** 缺图封面占位块：渐变底居中叠加低对比 Lucide.Disc3，保持原函数签名不破坏调用点。 */
 @Composable
 fun CoverBlock(
     brush: Brush,
@@ -237,12 +239,22 @@ fun CoverBlock(
     size: Int? = null,
     circular: Boolean = false,
 ) {
-    Box(
+    BoxWithConstraints(
         modifier
             .then(if (size != null) Modifier.size(size.dp) else Modifier)
             .then(if (circular) Modifier.clip(CircleShape) else Modifier)
-            .background(brush)
-    )
+            .background(brush),
+        contentAlignment = Alignment.Center,
+    ) {
+        val edge = minOf(maxWidth, maxHeight)
+        val iconSize = (edge * 0.42f).coerceIn(18.dp, 88.dp)
+        Icon(
+            imageVector = Lucide.Disc3,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.20f),
+            modifier = Modifier.size(iconSize),
+        )
+    }
 }
 
 /** 小圆点，用于底栏激活态。 */

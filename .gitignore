@@ -1,31 +1,51 @@
+# 内部规划、代理规则、工作区与第三方音源脚本（禁止提交到公开仓库）
+AGENTS.md
+AGENTS.md.orig
+base.apk
+work/
+.workbuddy/
+music-ui/
+docs/superpowers/
+docs/agents/
+docs/ledger.md
+docs/lessons/
+docs/design/
+docs/music-link-provider.md
+docs/relay-ranking.md
+docs/specs/music-source.md
+docs/specs/open-questions.md
+docs/specs/app/playback.md
+scripts/codex-plan.ps1
+scripts/probe.sh
+scripts/relay_probe.py
+scripts/relay_probe.md
+音源--解压我本地导入/
+*音源*
+*-music-source*.js
+
 # Android / Gradle 构建缓存与产物
 app/.gradle/
 app/.kotlin/
 app/build/
 app/app/build/
 app/local.properties
-local.properties
 *.apk
 *.aab
 *.ap_
 *.dex
 *.class
 
-# 密钥、签名与环境配置
+# 密钥与凭据
 *.keystore
 *.jks
 *.p12
 .env
 .env.*
 
-# 本地测试脚本与临时工作区
-work/
-*.js
-*.tmp
-*.log
-
-# IDE 与系统文件
+# IDE 与系统垃圾文件
 .idea/
 *.iml
 .DS_Store
 Thumbs.db
+*.tmp
+*.log

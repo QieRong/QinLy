@@ -6,16 +6,26 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -27,8 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.playback.SleepTimer
+import com.qinly.music.ui.adaptive.rememberWindowMetrics
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.Palette
@@ -74,18 +87,19 @@ fun PlayerMenuSheet(
     val mainSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val subSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    // 第一层：只有入口
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = mainSheet,
-        containerColor = palette.background,
-        contentColor = palette.onBackground,
-    ) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 28.dp)) {
+    val metrics = rememberWindowMetrics()
+    val mainBody: @Composable (Boolean) -> Unit = { isBottomSheet ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .then(if (isBottomSheet) Modifier.navigationBarsPadding() else Modifier)
+                .padding(bottom = if (isBottomSheet) 24.dp else 14.dp),
+        ) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(start = 16.dp, end = 8.dp, top = if (isBottomSheet) 8.dp else 12.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(s.more, Modifier.weight(1f), style = AppTypography.displaySmall, color = palette.onBackground)
@@ -135,65 +149,139 @@ fun PlayerMenuSheet(
         }
     }
 
-    // 第二层：叠在第一层上面的档位窗
-    if (sub != SubPage.None) {
+    val subBody: @Composable (Boolean) -> Unit = { isBottomSheet ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .then(if (isBottomSheet) Modifier.navigationBarsPadding() else Modifier)
+                .padding(bottom = if (isBottomSheet) 20.dp else 12.dp),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = if (isBottomSheet) 8.dp else 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (sub == SubPage.Speed) s.playbackSpeed else s.sleepTimer,
+                    modifier = Modifier.weight(1f),
+                    style = AppTypography.displaySmall,
+                    color = palette.onBackground,
+                )
+                if (sub == SubPage.Sleep && sleepRemainingMs > 0) {
+                    Text(
+                        text = SleepTimer.formatRemaining(sleepRemainingMs),
+                        style = AppTypography.bodySmall,
+                        color = palette.accent,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                }
+                IconAction(Lucide.X, palette, s.close, onClick = { sub = SubPage.None })
+            }
+            Hairline(palette)
+
+            if (sub == SubPage.Speed) {
+                SPEEDS.forEach { value ->
+                    PickRow(
+                        label = formatSpeed(value),
+                        selected = abs(value - speed) < 0.01f,
+                        palette = palette,
+                    ) {
+                        onSelectSpeed(value)
+                        sub = SubPage.None
+                    }
+                }
+            } else {
+                SLEEP_MINUTES.forEach { minutes ->
+                    PickRow(
+                        label = if (minutes == 0) s.off else s.minutesLabel(minutes),
+                        selected = sleepMinutes == minutes,
+                        palette = palette,
+                    ) {
+                        onSelectSleep(minutes)
+                        sub = SubPage.None
+                    }
+                }
+            }
+        }
+    }
+
+    // 第一层：手机横屏与平板走居中限高弹窗，竖屏保持原生底部弹层。
+    if (metrics.useCenteredSheetDialog) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth(0.92f)
+                        .heightIn(max = (maxHeight * 0.90f).coerceAtMost(620.dp)),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = palette.background,
+                    contentColor = palette.onBackground,
+                ) {
+                    mainBody(false)
+                }
+            }
+        }
+    } else {
         ModalBottomSheet(
-            onDismissRequest = { sub = SubPage.None },
-            sheetState = subSheet,
-            // 四周留白 + 全圆角：贴底的第二层会把第一层整个盖住，看不出"叠了一层"
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
-            shape = RoundedCornerShape(20.dp),
+            onDismissRequest = onDismiss,
+            sheetState = mainSheet,
             containerColor = palette.background,
             contentColor = palette.onBackground,
         ) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (sub == SubPage.Speed) s.playbackSpeed else s.sleepTimer,
-                        modifier = Modifier.weight(1f),
-                        style = AppTypography.displaySmall,
-                        color = palette.onBackground,
-                    )
-                    if (sub == SubPage.Sleep && sleepRemainingMs > 0) {
-                        Text(
-                            text = SleepTimer.formatRemaining(sleepRemainingMs),
-                            style = AppTypography.bodySmall,
-                            color = palette.accent,
-                            modifier = Modifier.padding(end = 8.dp),
-                        )
-                    }
-                    IconAction(Lucide.X, palette, s.close, onClick = { sub = SubPage.None })
-                }
-                Hairline(palette)
+            mainBody(true)
+        }
+    }
 
-                if (sub == SubPage.Speed) {
-                    SPEEDS.forEach { value ->
-                        PickRow(
-                            label = formatSpeed(value),
-                            selected = abs(value - speed) < 0.01f,
-                            palette = palette,
-                        ) {
-                            onSelectSpeed(value)
-                            sub = SubPage.None
-                        }
-                    }
-                } else {
-                    SLEEP_MINUTES.forEach { minutes ->
-                        PickRow(
-                            label = if (minutes == 0) s.off else s.minutesLabel(minutes),
-                            selected = sleepMinutes == minutes,
-                            palette = palette,
-                        ) {
-                            onSelectSleep(minutes)
-                            sub = SubPage.None
-                        }
+    // 第二层：叠在第一层上面的档位窗
+    if (sub != SubPage.None) {
+        if (metrics.useCenteredSheetDialog) {
+            Dialog(
+                onDismissRequest = { sub = SubPage.None },
+                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+            ) {
+                BoxWithConstraints(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .widthIn(max = 400.dp)
+                            .fillMaxWidth(0.86f)
+                            .heightIn(max = (maxHeight * 0.86f).coerceAtMost(460.dp)),
+                        shape = RoundedCornerShape(20.dp),
+                        color = palette.background,
+                        contentColor = palette.onBackground,
+                    ) {
+                        subBody(false)
                     }
                 }
+            }
+        } else {
+            ModalBottomSheet(
+                onDismissRequest = { sub = SubPage.None },
+                sheetState = subSheet,
+                // 四周留白 + 全圆角：贴底的第二层会把第一层整个盖住，看不出"叠了一层"
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+                shape = RoundedCornerShape(20.dp),
+                containerColor = palette.background,
+                contentColor = palette.onBackground,
+            ) {
+                subBody(true)
             }
         }
     }

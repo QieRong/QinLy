@@ -2,6 +2,7 @@ package com.qinly.music.playback
 
 import com.qinly.music.data.LxSourceEntry
 import com.qinly.music.data.LxSourceStore
+import com.qinly.music.data.MusicSourceConfig
 import com.qinly.music.data.MusicSourceSelection
 import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
@@ -13,47 +14,33 @@ import org.junit.Test
 
 class LxAndSourcesV2Test {
 
-    @Test fun builtinsDefaultOffAndCanBeDeletedWhileLxUsesDefaultChannelsOnly() {
+    @Test fun publicBuildStartsWithZeroBuiltinSourcesAndSupportsCustomImports() {
         val empty = MusicSourceSelection()
         assertFalse(empty.hasAnyOnlineSource)
         assertTrue(empty.activeSearchSources.isEmpty())
-        // 自带内置固定保留 A~D 四个默认通道；额外音源交由用户自行导入，不再自动解锁 E/F。
-        assertEquals(4, empty.visibleBuiltins.size)
-        assertEquals(listOf("A", "B", "C", "D"), empty.visibleBuiltins.map { it.displayCode })
-        assertEquals(listOf("A", "B", "C", "D"), empty.visibleCatalogChannels.map { it.displayCode })
+        assertTrue(empty.visibleBuiltins.isEmpty())
+        assertTrue(empty.visibleCatalogChannels.isEmpty())
         assertTrue(empty.unlockedExtraChannels.isEmpty())
-        assertEquals("E", MusicSourceSelection.QQ.displayCode)
-        assertEquals("F", MusicSourceSelection.MIGU.displayCode)
 
-        val enabledKuwo = empty.copy(enabledBuiltins = setOf(MusicSourceSelection.KUWO.id))
-        assertTrue(enabledKuwo.hasAnyOnlineSource)
-        assertEquals(listOf(MusicSourceSelection.KUWO), enabledKuwo.activeSearchSources)
-
-        val allDeleted = empty.copy(
-            deletedBuiltins = MusicSourceSelection.ALL_BUILTINS.map { it.id }.toSet(),
+        val custom = MusicSourceConfig(
+            id = "demo-v1",
+            name = "示例曲库",
+            origin = "https://music.example.com",
+            searchPath = "/search",
+            playPath = "/play",
+            downloadPath = "/download",
+            recordingPath = null,
         )
-        assertTrue(allDeleted.visibleBuiltins.isEmpty())
-        assertFalse(allDeleted.hasAnyOnlineSource)
-
-        val lx = LxSourceEntry(
-            id = "lx:demo",
-            name = "示例源",
-            version = "1",
-            platforms = listOf("wy", "tx", "kw", "kg", "mg"),
-            qualities = mapOf("wy" to listOf("128k", "320k", "flac")),
-        )
-        val lxOnly = allDeleted.copy(lxSources = listOf(lx), activeLxSourceId = lx.id)
-        assertTrue(lxOnly.hasAnyOnlineSource)
-        assertTrue(lxOnly.unlockedExtraChannels.isEmpty())
-        assertEquals(3, lxOnly.activeSearchSources.size)
-        assertEquals(listOf("A", "B", "C"), lxOnly.activeSearchSources.map { it.displayCode })
-        assertEquals(MusicSourceSelection.KUWO.id, lxOnly.selected?.id)
+        val withCustom = empty.copy(configs = listOf(custom))
+        assertTrue(withCustom.hasAnyOnlineSource)
+        assertEquals(listOf(custom), withCustom.activeSearchSources)
+        assertEquals(custom.id, withCustom.selected?.id)
     }
 
     @Test fun lxScriptHeaderAndObfuscatedDetectionWorks() {
         val obfuscated = """
             /**
-             * @name 示例源A
+             * @name 示例脚本
              * @version 1.2
              * @author test
              */
@@ -61,7 +48,7 @@ class LxAndSourcesV2Test {
         """.trimIndent()
         assertTrue(LxSourceStore.looksLikeLxScript(obfuscated))
         val header = LxSourceStore.parseHeader(obfuscated)
-        assertEquals("示例源A", header.name)
+        assertEquals("示例脚本", header.name)
         assertEquals("1.2", header.version)
         assertEquals("test", header.author)
 
@@ -94,12 +81,8 @@ class LxAndSourcesV2Test {
         assertEquals("0027oMO61wWi55", tx["songmid"])
     }
 
-    @Test fun nativeCatalogSignAndTrackNamespaceWork() {
-        val sign = NativeCatalogs.qqSign("""{"comm":{"ct":"19"}}""".toByteArray(Charsets.UTF_8))
-        assertTrue(sign.startsWith("zzc"))
-        assertTrue(sign.length >= 25)
+    @Test fun cleanHtmlAndTrackNamespaceWork() {
         assertEquals("孤勇者", NativeCatalogs.cleanHtml("<em>孤勇者</em> &amp; 伴奏").substringBefore(" &"))
-
         val qqId = MusicSourceSelection.QQ.trackId("0027oMO61wWi55")
         assertNotNull(qqId)
         assertEquals("0027oMO61wWi55", MusicSourceSelection.QQ.remoteTrackId(qqId!!))

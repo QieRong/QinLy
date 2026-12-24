@@ -3,6 +3,8 @@ package com.qinly.music.ui.components
 import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.ActivityNotFoundException
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -11,23 +13,42 @@ import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.playback.LinkedFolderScanner
 import com.qinly.music.ui.theme.Palette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
+
+/** 本地删除流程结束原因，用于区分完成、部分成功、系统拒权/取消与异常失败，防止调用方误删记录或误报。 */
+internal enum class DeleteFinishReason {
+    Completed,
+    Partial,
+    Cancelled,
+    Failed,
+}
+
+internal data class LocalDeleteOutcome(
+    val deletedUris: Set<String>,
+    val reason: DeleteFinishReason,
+)
 
 /**
  * 混合删除顺序协调器（纯 Kotlin，供单测验证）：
@@ -64,6 +85,36 @@ internal object MixedDeleteCoordinator {
         val merged = mediaOutcome.deleted + safDeleted
         return Outcome(deleted = merged, complete = merged.size >= total)
     }
+
+    /** 判断异常是否属于可预期的本地文件删除失败（含 SAF FileNotFoundException），协程取消绝不吞掉。 */
+    fun isExpectedDeleteFailure(error: Throwable): Boolean = when (error) {
+        is CancellationException -> false
+        is IOException,
+        is SecurityException,
+        is IllegalArgumentException,
+        is IllegalStateException,
+        is UnsupportedOperationException -> true
+        else -> false
+    }
+
+    /** 汇总本次删除结束原因：仅按真实已删集合与失败/取消标记归因，杜绝取消或失败被当成成功。 */
+    fun resolveFinishOutcome(
+        requestedCount: Int,
+        deletedUris: Set<String>,
+        cancelled: Boolean,
+        failed: Boolean,
+    ): LocalDeleteOutcome {
+        if (requestedCount <= 0) {
+            return LocalDeleteOutcome(deletedUris = emptySet(), reason = DeleteFinishReason.Failed)
+        }
+        val reason = when {
+            deletedUris.size >= requestedCount && !failed -> DeleteFinishReason.Completed
+            deletedUris.isNotEmpty() -> DeleteFinishReason.Partial
+            cancelled && !failed -> DeleteFinishReason.Cancelled
+            else -> DeleteFinishReason.Failed
+        }
+        return LocalDeleteOutcome(deletedUris = deletedUris, reason = reason)
+    }
 }
 
 /**
@@ -77,6 +128,8 @@ internal fun LocalDeleteDialog(
     uris: List<String>,
     label: String,
     palette: Palette,
+    skipConfirm: Boolean = false,
+    onOutcome: ((LocalDeleteOutcome) -> Unit)? = null,
     onFinish: (Set<String>) -> Unit,
 ) {
     val s = LocalStrings.current
@@ -85,13 +138,25 @@ internal fun LocalDeleteDialog(
     val scope = rememberCoroutineScope()
     var submitted by rememberSaveable { mutableStateOf(false) }
     var failed by rememberSaveable { mutableStateOf(false) }
-    val safUris = uris.filter(LinkedFolderScanner::isSafTrackUri)
-    val mediaUris = uris.filterNot(LinkedFolderScanner::isSafTrackUri)
+    var finished by rememberSaveable { mutableStateOf(false) }
+    val safUris = remember(uris) { uris.filter(LinkedFolderScanner::isSafTrackUri) }
+    val mediaUris = remember(uris) { uris.filterNot(LinkedFolderScanner::isSafTrackUri) }
     var remaining by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(mediaUris.toList()) }
     var removed by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(emptyList()) }
 
-    fun finish() {
-        onFinish(removed.toSet())
+    // 快速连点、关闭弹窗或配置变更重建后，同一删除会话仅允许回调一次结束结果。
+    fun finish(cancelled: Boolean = false) {
+        if (finished) return
+        finished = true
+        val deletedSet = removed.toSet()
+        val outcome = MixedDeleteCoordinator.resolveFinishOutcome(
+            requestedCount = uris.size,
+            deletedUris = deletedSet,
+            cancelled = cancelled,
+            failed = failed,
+        )
+        onOutcome?.invoke(outcome)
+        onFinish(deletedSet)
     }
 
     suspend fun deleteSafUris(): Set<String> = withContext(Dispatchers.IO) {
@@ -99,12 +164,8 @@ internal fun LocalDeleteDialog(
             for (raw in safUris) {
                 val ok = try {
                     DocumentsContract.deleteDocument(resolver, Uri.parse(raw))
-                } catch (_: SecurityException) {
-                    false
-                } catch (_: IllegalArgumentException) {
-                    false
-                } catch (_: UnsupportedOperationException) {
-                    false
+                } catch (error: Throwable) {
+                    if (MixedDeleteCoordinator.isExpectedDeleteFailure(error)) false else throw error
                 }
                 if (ok) add(raw)
             }
@@ -114,7 +175,7 @@ internal fun LocalDeleteDialog(
     suspend fun finishSafAfterMedia() {
         val deletedSaf = if (safUris.isNotEmpty()) deleteSafUris() else emptySet()
         if (deletedSaf.isNotEmpty()) removed = (removed + deletedSaf).distinct()
-        if (removed.size < uris.size) failed = true else finish()
+        if (removed.size < uris.size) failed = true else finish(cancelled = false)
     }
 
     suspend fun deleteMediaFile(uri: String): Boolean = withContext(Dispatchers.IO) {
@@ -132,9 +193,12 @@ internal fun LocalDeleteDialog(
                 }
                 failed = true
                 return null
-            } catch (_: IllegalArgumentException) {
-                failed = true
-                return null
+            } catch (error: Throwable) {
+                if (MixedDeleteCoordinator.isExpectedDeleteFailure(error)) {
+                    failed = true
+                    return null
+                }
+                throw error
             }
             remaining = remaining.drop(1)
         }
@@ -147,32 +211,95 @@ internal fun LocalDeleteDialog(
         return null
     }
 
-    // 保存本次提交的 URI，重复点击和系统返回都不会改到别的曲目。
+    // 保存系统授权与权限回调结果，旋转重建后可继续消费且消费即清零，避免重复删除。
     var confirmationResult by rememberSaveable { mutableStateOf<Int?>(null) }
+    var permissionResult by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         confirmationResult = result.resultCode
     }
+    fun launchIntentSender(intentSenderRequest: IntentSenderRequest) {
+        try {
+            request.launch(intentSenderRequest)
+        } catch (_: ActivityNotFoundException) {
+            failed = true
+        } catch (_: IntentSender.SendIntentException) {
+            failed = true
+        } catch (error: Throwable) {
+            if (MixedDeleteCoordinator.isExpectedDeleteFailure(error)) failed = true else throw error
+        }
+    }
     androidx.compose.runtime.LaunchedEffect(confirmationResult) {
         val result = confirmationResult ?: return@LaunchedEffect
+        if (finished) return@LaunchedEffect
         if (result != Activity.RESULT_OK) {
-            finish()
+            finish(cancelled = true)
         } else if (Build.VERSION.SDK_INT >= 30) {
             removed = (removed + mediaUris).distinct()
             finishSafAfterMedia()
         } else {
-            deleteRemaining()?.let {
-                confirmationResult = null
-                request.launch(it)
+            deleteRemaining()?.let(::launchIntentSender)
+        }
+        // 等挂起的删除完成后再清除键，避免重组取消当前 LaunchedEffect。
+        confirmationResult = null
+    }
+    val writePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permissionResult = granted
+    }
+    androidx.compose.runtime.LaunchedEffect(permissionResult) {
+        val granted = permissionResult ?: return@LaunchedEffect
+        if (finished) return@LaunchedEffect
+        if (granted) {
+            deleteRemaining()?.let(::launchIntentSender)
+        } else {
+            finish(cancelled = true)
+        }
+        permissionResult = null
+    }
+
+    fun startDelete() {
+        if (submitted || finished) return
+        submitted = true
+        scope.launch {
+            if (uris.isEmpty()) {
+                failed = true
+                return@launch
+            }
+            if (mediaUris.isEmpty()) {
+                finishSafAfterMedia()
+                return@launch
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    val pending = MediaStore.createDeleteRequest(resolver, mediaUris.map(Uri::parse))
+                    launchIntentSender(IntentSenderRequest.Builder(pending.intentSender).build())
+                } catch (error: Throwable) {
+                    if (MixedDeleteCoordinator.isExpectedDeleteFailure(error)) failed = true else throw error
+                }
+            } else if (Build.VERSION.SDK_INT <= 28 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                try {
+                    writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                } catch (_: ActivityNotFoundException) {
+                    failed = true
+                } catch (error: Throwable) {
+                    if (MixedDeleteCoordinator.isExpectedDeleteFailure(error)) failed = true else throw error
+                }
+            } else {
+                deleteRemaining()?.let(::launchIntentSender)
             }
         }
     }
-    val writePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) scope.launch { deleteRemaining() } else finish()
+
+    // 调用方已在业务弹窗完成二次确认时直接发起系统授权，旋转重建因 submitted=true 不会重复拉起。
+    androidx.compose.runtime.LaunchedEffect(skipConfirm) {
+        if (skipConfirm && !submitted && !finished) startDelete()
     }
 
-    if (!submitted || failed) {
+    if (!finished && ((!submitted && !skipConfirm) || failed)) {
         AlertDialog(
-            onDismissRequest = { finish() },
+            onDismissRequest = { finish(cancelled = !failed) },
             title = { Text(if (failed) s.deleteFailed else s.deleteFiles(uris.size)) },
             text = if (failed) null else ({
                 Text(listOf(label, s.deleteFileMessage).filter { it.isNotBlank() }.joinToString("\n\n"))
@@ -181,39 +308,18 @@ internal fun LocalDeleteDialog(
             titleContentColor = palette.onBackground,
             textContentColor = palette.onBackground,
             confirmButton = {
-                TextButton(onClick = {
-                    if (failed) {
-                        finish()
-                    } else if (!submitted) {
-                        submitted = true
-                        scope.launch {
-                            if (mediaUris.isEmpty()) {
-                                finishSafAfterMedia()
-                                return@launch
-                            }
-                            if (Build.VERSION.SDK_INT >= 30) {
-                                try {
-                                    val pending = MediaStore.createDeleteRequest(resolver, mediaUris.map(Uri::parse))
-                                    request.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                                } catch (_: SecurityException) {
-                                    failed = true
-                                } catch (_: IllegalArgumentException) {
-                                    failed = true
-                                }
-                            } else if (Build.VERSION.SDK_INT <= 28 &&
-                                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                                PackageManager.PERMISSION_GRANTED
-                            ) {
-                                writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                            } else {
-                                deleteRemaining()?.let(request::launch)
-                            }
-                        }
-                    }
-                }) { Text(if (failed) s.close else s.deleteFiles(uris.size), color = palette.accent) }
+                TextButton(
+                    onClick = { if (failed) finish(cancelled = false) else startDelete() },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (failed) s.close else s.deleteFiles(uris.size), color = palette.accent) }
             },
             dismissButton = {
-                if (!failed) TextButton(onClick = { finish() }) { Text(s.cancel, color = palette.onBackground) }
+                if (!failed) {
+                    TextButton(
+                        onClick = { finish(cancelled = true) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(s.cancel, color = palette.onBackground) }
+                }
             },
         )
     }

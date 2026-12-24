@@ -144,7 +144,7 @@ internal object SongEdits {
             }
             if (base.length() > 0) editor.putString(entry.key, base.toString())
         }
-        editor.apply()
+        check(editor.commit()) { "Song edits restore failed" }
         changes.value++
     }
 

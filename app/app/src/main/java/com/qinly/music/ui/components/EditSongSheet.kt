@@ -10,27 +10,35 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -46,6 +54,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.qinly.music.data.SongEdit
 import com.qinly.music.data.SongEdits
@@ -58,6 +68,7 @@ import com.qinly.music.playback.Lyrics
 import com.qinly.music.playback.TagWriteJournal
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.LocalAudioCatalog
+import com.qinly.music.ui.adaptive.rememberWindowMetrics
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.Palette
@@ -246,16 +257,14 @@ internal fun EditSongSheet(
         )
         return
     }
-    ModalBottomSheet(
-        onDismissRequest = { if (!writingMp3) onDismiss() },
-        sheetState = rememberModalBottomSheetState(
-            skipPartiallyExpanded = true,
-            confirmValueChange = { it != SheetValue.Hidden || attempt == 0 },
-        ),
-        containerColor = palette.background,
-        contentColor = palette.onBackground,
-    ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
+    val metrics = rememberWindowMetrics()
+    val editorBody: @Composable (Boolean) -> Unit = { isBottomSheet ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .then(if (isBottomSheet) Modifier.navigationBarsPadding().imePadding() else Modifier)
+                .padding(horizontal = 16.dp, vertical = if (isBottomSheet) 0.dp else 8.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (writingMp3) Spacer(Modifier.width(48.dp))
                 else IconAction(Lucide.X, palette, s.close, onClick = onDismiss)
@@ -322,6 +331,51 @@ internal fun EditSongSheet(
                 }
                 Spacer(Modifier.height(20.dp))
             }
+        }
+    }
+
+    if (metrics.useCenteredSheetDialog) {
+        Dialog(
+            onDismissRequest = { if (!writingMp3) onDismiss() },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+                dismissOnBackPress = !writingMp3,
+                dismissOnClickOutside = !writingMp3,
+            ),
+        ) {
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .imePadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = 540.dp)
+                        .fillMaxWidth(0.92f)
+                        .heightIn(max = (maxHeight * 0.92f).coerceAtMost(680.dp)),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = palette.background,
+                    contentColor = palette.onBackground,
+                ) {
+                    editorBody(false)
+                }
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = { if (!writingMp3) onDismiss() },
+            sheetState = rememberModalBottomSheetState(
+                skipPartiallyExpanded = true,
+                confirmValueChange = { it != SheetValue.Hidden || attempt == 0 },
+            ),
+            containerColor = palette.background,
+            contentColor = palette.onBackground,
+        ) {
+            editorBody(true)
         }
     }
 }

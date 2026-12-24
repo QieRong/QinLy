@@ -1,6 +1,7 @@
 package com.qinly.music.data
 
 import android.content.Context
+import com.qinly.music.qinlyContainer
 import com.qinly.music.playback.AudioEffectsEngine
 import com.qinly.music.playback.DesktopLyricColor
 import com.qinly.music.playback.EqPreset
@@ -11,6 +12,10 @@ import com.qinly.music.playback.ReplayGainSettings
 import com.qinly.music.playback.TempCacheEvictor
 import com.qinly.music.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.OutputStream
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -48,7 +53,7 @@ internal data class TrackFingerprint(
 
 internal data class BackupPayload(
     val schemaVersion: Int = BackupManager.CURRENT_SCHEMA_VERSION,
-    val appVersion: String = "0.6.1",
+    val appVersion: String = "0.7.0.1",
     val exportedAtMs: Long = System.currentTimeMillis(),
     val playlists: List<UserPlaylist> = emptyList(),
     val favoriteIds: Set<String> = emptySet(),
@@ -56,6 +61,8 @@ internal data class BackupPayload(
     val favoriteLocalFingerprints: List<TrackFingerprint> = emptyList(),
     val songEdits: List<StoredSongEdit> = emptyList(),
     val settings: BackupSettings = BackupSettings(),
+    val listeningRecords: List<ListeningRecord> = emptyList(),
+    val hasListeningRecords: Boolean = true,
 )
 
 internal sealed interface BackupParseResult {
@@ -75,6 +82,7 @@ internal data class BackupRestoreOutcome(
     val playlistsCount: Int = 0,
     val favoritesCount: Int = 0,
     val editsCount: Int = 0,
+    val rollbackFailed: Boolean = false,
 )
 
 /**
@@ -85,19 +93,36 @@ internal object BackupManager {
     const val CURRENT_SCHEMA_VERSION = 1
     private const val APP_NAME = "Qinly"
 
-    fun encode(payload: BackupPayload, pretty: Boolean = true): String {
-        val bodyMap = encodeBodyMap(payload)
-        val canonicalBody = BackupJson.stringify(bodyMap, pretty = false)
-        val checksum = sha256Hex(canonicalBody)
-        val root = linkedMapOf<String, Any?>(
+    private val restoreMutex = Mutex()
+    const val FILE_LIMIT = 16 * 1024 * 1024
+
+    private fun envelope(payload: BackupPayload, limit: Int): Map<String, Any?> {
+        val body = encodeBodyMap(payload)
+        val checksum = digestJson(body, limit)
+        return linkedMapOf(
             "schemaVersion" to payload.schemaVersion,
             "app" to APP_NAME,
             "appVersion" to payload.appVersion,
             "exportedAt" to payload.exportedAtMs,
             "checksumSha256" to checksum,
-            "body" to bodyMap,
+            "body" to body,
         )
-        return BackupJson.stringify(root, pretty = pretty)
+    }
+
+    fun encode(payload: BackupPayload, pretty: Boolean = true): String =
+        BackupJson.stringify(envelope(payload, FILE_LIMIT), pretty)
+
+    // 先按实际 UTF-8 字节预检整个文件，超限时不打开、更不截断目标文件。
+    fun writeLimited(payload: BackupPayload, limit: Int = FILE_LIMIT, open: () -> OutputStream) {
+        val root = envelope(payload, limit)
+        BackupByteSink(limit).bufferedWriter().use { BackupJson.writeValue(it, root) }
+        open().bufferedWriter().use { BackupJson.writeValue(it, root) }
+    }
+
+    private fun digestJson(value: Any?, limit: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        BackupByteSink(limit, digest).bufferedWriter().use { BackupJson.writeValue(it, value) }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     fun decode(rawJson: String): BackupParseResult {
@@ -111,12 +136,16 @@ internal object BackupManager {
         @Suppress("UNCHECKED_CAST")
         val bodyMap = root["body"] as? Map<String, Any?> ?: return BackupParseResult.InvalidFormat
         val expectedChecksum = (root["checksumSha256"] as? String)?.trim().orEmpty()
-        val actualChecksum = sha256Hex(BackupJson.stringify(bodyMap, pretty = false))
+        val actualChecksum = try {
+            digestJson(bodyMap, FILE_LIMIT)
+        } catch (_: BackupTooLarge) {
+            return BackupParseResult.InvalidFormat
+        }
         if (expectedChecksum.isEmpty() || !expectedChecksum.equals(actualChecksum, ignoreCase = true)) {
             return BackupParseResult.ChecksumMismatch
         }
 
-        val appVersion = (root["appVersion"] as? String)?.ifBlank { "0.6.1" } ?: "0.6.1"
+        val appVersion = (root["appVersion"] as? String)?.ifBlank { "0.7.0.1" } ?: "0.7.0.1"
         val exportedAt = (root["exportedAt"] as? Number)?.toLong() ?: 0L
         val payload = decodeBody(version, appVersion, exportedAt, bodyMap) ?: return BackupParseResult.InvalidFormat
         return BackupParseResult.Valid(payload)
@@ -244,9 +273,10 @@ internal object BackupManager {
             localById[id]?.let { TrackFingerprint(it.id, it.title, it.artist, it.album, it.durationMs) }
         }
         val edits = sanitizeEditsForSnapshot(SongEdits.exportAll(context), includeLocalArtworkUris)
+        val listening = context.qinlyContainer().listeningStatsStore.snapshot()
         val appVer = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "0.6.1" }
+        }.getOrNull().orEmpty().ifBlank { "0.7.0.1" }
 
         BackupPayload(
             schemaVersion = CURRENT_SCHEMA_VERSION,
@@ -274,12 +304,12 @@ internal object BackupManager {
                 replayGain = AppPrefs.replayGain(context),
                 equalizer = AppPrefs.readEqualizer(context),
             ),
+            listeningRecords = listening,
         )
     }
 
     /**
-     * 事务化恢复：写入前先拍全量内存快照，任一存储步骤失败立即回滚至恢复前状态，
-     * 保证本机数据绝不处于半损坏状态。
+     * 恢复前保存独立快照。写入失败时逐项回滚，有任一项未恢复则明确反馈。
      */
     suspend fun restore(
         context: Context,
@@ -289,28 +319,59 @@ internal object BackupManager {
         onApplyTheme: (ThemeMode) -> Unit,
         onApplyLang: (String) -> Unit,
     ): BackupRestoreOutcome = withContext(Dispatchers.IO) {
-        val snapshot = capture(context, localCatalog, includeLocalArtworkUris = true)
-        val rebound = rebindToLocalCatalog(rawPayload, localCatalog)
-        val overwrite = strategy == RestoreStrategy.Overwrite
-        try {
-            check(UserPlaylists.restoreAll(context, rebound.playlists, overwrite))
-            check(AppPrefs.restoreFavorites(context, rebound.favoriteIds, rebound.favoriteOnlineTracks, overwrite))
-            SongEdits.restoreAll(context, rebound.songEdits, overwrite)
-            applySettings(context, rebound.settings, onApplyTheme, onApplyLang)
-            BackupRestoreOutcome(
-                ok = true,
-                playlistsCount = rebound.playlists.size,
-                favoritesCount = rebound.favoriteIds.size,
-                editsCount = rebound.songEdits.size,
-            )
-        } catch (_: Throwable) {
-            // 事务回滚：恢复快照
-            runCatching { UserPlaylists.restoreAll(context, snapshot.playlists, overwrite = true) }
-            runCatching { AppPrefs.restoreFavorites(context, snapshot.favoriteIds, snapshot.favoriteOnlineTracks, overwrite = true) }
-            runCatching { SongEdits.restoreAll(context, snapshot.songEdits, overwrite = true) }
-            runCatching { applySettings(context, snapshot.settings, onApplyTheme, onApplyLang) }
-            BackupRestoreOutcome(ok = false)
+        // 多次确认串行化，恢复中途退后台也必须完成提交或回滚。
+        restoreMutex.withLock {
+            val store = context.qinlyContainer().listeningStatsStore
+            val revision = store.revision.value
+            val snapshot = try {
+                capture(context, localCatalog, includeLocalArtworkUris = true)
+            } catch (_: Exception) {
+                return@withLock BackupRestoreOutcome(false)
+            }
+            val data = rebindToLocalCatalog(rawPayload, localCatalog)
+            val overwrite = strategy == RestoreStrategy.Overwrite
+            withContext(NonCancellable) {
+                restoreTransaction(
+                    apply = {
+                        check(UserPlaylists.restoreAll(context, data.playlists, overwrite))
+                        check(AppPrefs.restoreFavorites(context, data.favoriteIds, data.favoriteOnlineTracks, overwrite))
+                        SongEdits.restoreAll(context, data.songEdits, overwrite)
+                        applySettings(context, data.settings, onApplyTheme, onApplyLang)
+                        // 统计是最后一次原子写入。失败时文件保持不变，避免回滚覆盖期间新增的记录。
+                        check(restoreListening(store, data, overwrite, revision))
+                        BackupRestoreOutcome(true, data.playlists.size, data.favoriteIds.size, data.songEdits.size)
+                    },
+                    { check(UserPlaylists.restoreAll(context, snapshot.playlists, overwrite = true)) },
+                    { check(AppPrefs.restoreFavorites(context, snapshot.favoriteIds, snapshot.favoriteOnlineTracks, true)) },
+                    { SongEdits.restoreAll(context, snapshot.songEdits, overwrite = true) },
+                    { applySettings(context, snapshot.settings, onApplyTheme, onApplyLang) },
+                )
+            }
         }
+    }
+
+    internal fun restoreListening(
+        store: ListeningStatsStore, data: BackupPayload, overwrite: Boolean, revision: Int,
+    ): Boolean {
+        if (!data.hasListeningRecords || (!overwrite && data.listeningRecords.isEmpty())) return true
+        return store.restore(data.listeningRecords, overwrite, revision)
+    }
+
+    internal suspend fun restoreTransaction(
+        apply: suspend () -> BackupRestoreOutcome,
+        vararg rollback: suspend () -> Unit,
+    ): BackupRestoreOutcome = try {
+        apply()
+    } catch (_: Exception) {
+        var failed = false
+        for (step in rollback) {
+            try {
+                step()
+            } catch (_: Exception) {
+                failed = true
+            }
+        }
+        BackupRestoreOutcome(false, rollbackFailed = failed)
     }
 
     private fun applySettings(
@@ -324,6 +385,7 @@ internal object BackupManager {
         AppPrefs.setShowLyricRomaji(context, s.lyricRomaji)
         AppPrefs.setLockScreenLyrics(context, s.lockScreenLyrics)
         AppPrefs.setBluetoothLyrics(context, s.bluetoothLyrics)
+        AppPrefs.setDesktopLyrics(context, s.desktopLyrics)
         AppPrefs.setDesktopLyricColor(context, DesktopLyricColor.fromId(s.desktopLyricColor))
         AppPrefs.setWifiDownloadsOnly(context, s.wifiDownloadsOnly)
         AppPrefs.setOfflineOnly(context, s.offlineOnly)
@@ -338,7 +400,7 @@ internal object BackupManager {
 
     // ---------- 编解码细节 ----------
 
-    private fun encodeBodyMap(p: BackupPayload): Map<String, Any?> = linkedMapOf(
+    private fun encodeBodyMap(p: BackupPayload): Map<String, Any?> = linkedMapOf<String, Any?>(
         "playlists" to p.playlists.map { pl ->
             linkedMapOf(
                 "id" to pl.id,
@@ -397,7 +459,9 @@ internal object BackupManager {
                 "loudnessGainMb" to p.settings.equalizer.loudnessGainMb,
             ),
         ),
-    )
+    ).apply {
+        if (p.hasListeningRecords) put("listeningRecords", p.listeningRecords.map(ListeningStatsStore::encodeCompact))
+    }
 
     private fun encodeTrack(t: Track): Map<String, Any?> = linkedMapOf(
         "id" to t.id,
@@ -487,6 +551,11 @@ internal object BackupManager {
                 loudnessGainMb = (eqMap["loudnessGainMb"] as? Number)?.toInt() ?: 300,
             ).normalized(),
         )
+        val hasListeningRecords = "listeningRecords" in body
+        val listeningRecords = if (hasListeningRecords) {
+            val rows = body["listeningRecords"] as? List<*> ?: return null
+            rows.map { ListeningStatsStore.decodeCompact(it) ?: return null }
+        } else emptyList()
         return BackupPayload(
             schemaVersion = version,
             appVersion = appVersion,
@@ -497,6 +566,8 @@ internal object BackupManager {
             favoriteLocalFingerprints = favFps,
             songEdits = edits,
             settings = settings,
+            listeningRecords = listeningRecords,
+            hasListeningRecords = hasListeningRecords,
         )
     }
 
@@ -527,4 +598,22 @@ internal object BackupManager {
     internal fun sha256Hex(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(Locale.ROOT, it) }
+}
+
+internal class BackupTooLarge : java.io.IOException()
+
+private class BackupByteSink(
+    private var remaining: Int,
+    private val digest: MessageDigest? = null,
+) : OutputStream() {
+    override fun write(b: Int) {
+        if (remaining-- <= 0) throw BackupTooLarge()
+        digest?.update(b.toByte())
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len > remaining) throw BackupTooLarge()
+        remaining -= len
+        digest?.update(b, off, len)
+    }
 }

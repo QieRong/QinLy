@@ -13,6 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -20,14 +24,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
 import com.qinly.music.i18n.ActionText
@@ -35,11 +45,14 @@ import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.downloadCenter
 import com.qinly.music.playback.DownloadTaskRecord
 import com.qinly.music.playback.Downloader
+import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.LocalAudioCatalog
 import com.qinly.music.ui.components.Hairline
 import com.qinly.music.ui.components.IconAction
+import com.qinly.music.ui.components.LocalDeleteDialog
 import com.qinly.music.ui.components.ScrollableList
+import com.qinly.music.ui.components.StringListSaver
 import com.qinly.music.ui.components.TrackArtwork
 import com.qinly.music.ui.icons.Lucide
 import com.qinly.music.ui.theme.AppTypography
@@ -54,6 +67,7 @@ internal fun DownloadsScreen(
     palette: Palette,
     onBack: () -> Unit,
     onPlayTrack: (Track, List<Track>) -> Unit,
+    onFilesDeleted: (Set<String>) -> Unit = {},
 ) {
     val s = LocalStrings.current
     val dc = s.downloadCenter
@@ -65,6 +79,38 @@ internal fun DownloadsScreen(
     val activeTasks = remember(tasks) { tasks.filter { it.isActive } }
     val failedTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Failed } }
     val doneTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Done } }
+    // 快速连点时只保留一项删除请求，授权返回时按保存的任务和 URI 核对。
+    var confirmRemoveSaved by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(emptyList()) }
+    var deleteLocalFileChecked by rememberSaveable { mutableStateOf(false) }
+    var pendingFileDeleteSaved by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(emptyList()) }
+    var confirmClearDone by rememberSaveable { mutableStateOf(false) }
+    val confirmRemoveTarget = remember(confirmRemoveSaved) { DownloadDeleteFlow.restorePending(confirmRemoveSaved) }
+    val pendingFileDelete = remember(pendingFileDeleteSaved) { DownloadDeleteFlow.restorePending(pendingFileDeleteSaved) }
+    val deleteBusy = !DownloadDeleteFlow.canStartNewDelete(confirmRemoveTarget, pendingFileDelete, confirmClearDone)
+
+    fun showDeleteHint(hint: DownloadDeleteHint, title: String = "") {
+        val message = when (hint) {
+            DownloadDeleteHint.RecordRemoved -> "${dc.recordRemoved} · $title"
+            DownloadDeleteHint.RecordNotRemoved -> dc.recordNotRemoved
+            DownloadDeleteHint.RecordAndFileDeleted -> "${dc.recordAndFileDeleted} · $title"
+            DownloadDeleteHint.LocalFileDeletedOnly -> "${dc.localFileDeletedOnly} · $title"
+            DownloadDeleteHint.FileDeleteCancelledKept -> dc.fileDeleteCancelledKept
+            DownloadDeleteHint.CompletedCleared -> dc.completedCleared
+            DownloadDeleteHint.NoCompletedToClear -> dc.noCompletedToClear
+            DownloadDeleteHint.None -> return
+        }
+        val tone = when (hint) {
+            DownloadDeleteHint.RecordNotRemoved, DownloadDeleteHint.LocalFileDeletedOnly -> HintTone.Error
+            else -> HintTone.Info
+        }
+        Hints.show(message, tone = tone)
+    }
+
+    fun requestRemove(record: DownloadTaskRecord) {
+        if (confirmRemoveSaved.isNotEmpty() || pendingFileDeleteSaved.isNotEmpty() || confirmClearDone) return
+        deleteLocalFileChecked = false
+        confirmRemoveSaved = DownloadDeleteFlow.savePending(DownloadDeleteFlow.toPending(record))
+    }
 
     fun playCompleted(record: DownloadTaskRecord) {
         val local = catalog.tracks.orEmpty()
@@ -95,10 +141,18 @@ internal fun DownloadsScreen(
                 )
                 if (doneTasks.isNotEmpty()) {
                     TextButton(
-                        onClick = { Downloader.clearDone(context) },
+                        onClick = {
+                            if (DownloadDeleteFlow.canStartNewDelete(confirmRemoveTarget, pendingFileDelete, confirmClearDone)) {
+                                confirmClearDone = true
+                            }
+                        },
+                        enabled = !deleteBusy,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text(dc.clearCompleted, color = palette.accent)
+                        Text(
+                            dc.clearCompleted,
+                            color = if (deleteBusy) palette.onBackgroundMuted else palette.accent,
+                        )
                     }
                 }
             }
@@ -168,7 +222,7 @@ internal fun DownloadsScreen(
                     onClick = { Downloader.retry(context, rec.taskId) },
                     onCancel = null,
                     onRetry = { Downloader.retry(context, rec.taskId) },
-                    onRemove = { Downloader.removeRecord(context, rec.taskId) },
+                    onRemove = { requestRemove(rec) },
                 )
                 Hairline(palette)
             }
@@ -185,12 +239,166 @@ internal fun DownloadsScreen(
                     onClick = { playCompleted(rec) },
                     onCancel = null,
                     onRetry = null,
-                    onRemove = { Downloader.removeRecord(context, rec.taskId) },
+                    onRemove = { requestRemove(rec) },
                 )
                 Hairline(palette)
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
+    }
+
+    confirmRemoveTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = {
+                confirmRemoveSaved = emptyList()
+                deleteLocalFileChecked = false
+            },
+            containerColor = palette.background,
+            titleContentColor = palette.onBackground,
+            textContentColor = palette.onBackground,
+            title = { Text(dc.removeRecordTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = target.title,
+                        style = AppTypography.titleMedium,
+                        color = palette.onBackground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = dc.removeRecordOnlyHint,
+                        style = AppTypography.bodyMedium,
+                        color = palette.onBackgroundMuted,
+                    )
+                    if (target.canDeleteFile) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = deleteLocalFileChecked,
+                                    role = Role.Checkbox,
+                                    onValueChange = { deleteLocalFileChecked = it },
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = deleteLocalFileChecked,
+                                onCheckedChange = null,
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = palette.accent,
+                                    uncheckedColor = palette.onBackgroundMuted,
+                                    checkmarkColor = palette.onAccent,
+                                ),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = dc.alsoDeleteLocalFile,
+                                style = AppTypography.bodyMedium,
+                                color = palette.onBackground,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (DownloadDeleteFlow.restorePending(confirmRemoveSaved)?.taskId != target.taskId) return@TextButton
+                        val removeFile = target.canDeleteFile && deleteLocalFileChecked
+                        confirmRemoveSaved = emptyList()
+                        deleteLocalFileChecked = false
+                        if (removeFile) {
+                            if (DownloadDeleteFlow.restorePending(pendingFileDeleteSaved) == null) {
+                                pendingFileDeleteSaved = DownloadDeleteFlow.savePending(target)
+                            }
+                        } else {
+                            val removed = Downloader.removeRecord(context, target.taskId)
+                            showDeleteHint(DownloadDeleteFlow.resolveRecordOnlyHint(removed), target.title)
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(dc.removeRecord, color = palette.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        confirmRemoveSaved = emptyList()
+                        deleteLocalFileChecked = false
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(s.cancel, color = palette.onBackground)
+                }
+            },
+        )
+    }
+
+    pendingFileDelete?.let { pending ->
+        val uri = pending.targetUri
+        if (uri.isNullOrBlank()) {
+            pendingFileDeleteSaved = emptyList()
+        } else {
+            key(pending.taskId, uri) {
+                LocalDeleteDialog(
+                    uris = listOf(uri),
+                    label = pending.title,
+                    palette = palette,
+                    skipConfirm = true,
+                    onOutcome = { outcome ->
+                        val active = DownloadDeleteFlow.restorePending(pendingFileDeleteSaved)
+                        if (active?.taskId != pending.taskId || active.targetUri != uri) return@LocalDeleteDialog
+                        pendingFileDeleteSaved = emptyList()
+                        val post = DownloadDeleteFlow.resolveFileDeletePostAction(
+                            outcome = outcome,
+                            removeRecord = { Downloader.removeRecord(context, pending.taskId) },
+                        )
+                        if (post.shouldCleanupRecordAndLibrary) {
+                            AppPrefs.unmarkDownloaded(context, pending.taskId)
+                            AppPrefs.unmarkDownloadedByUris(context, outcome.deletedUris)
+                            catalog.removeUris(outcome.deletedUris)
+                            onFilesDeleted(outcome.deletedUris)
+                        }
+                        showDeleteHint(post.hint, pending.title)
+                    },
+                ) {}
+            }
+        }
+    }
+
+    if (confirmClearDone) {
+        AlertDialog(
+            onDismissRequest = { confirmClearDone = false },
+            containerColor = palette.background,
+            titleContentColor = palette.onBackground,
+            textContentColor = palette.onBackground,
+            title = { Text(dc.clearCompletedTitle) },
+            text = { Text(dc.clearCompletedConfirmBody, color = palette.onBackgroundMuted) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (!confirmClearDone || pendingFileDelete != null) return@TextButton
+                        confirmClearDone = false
+                        val cleared = Downloader.clearDone(context)
+                        showDeleteHint(DownloadDeleteFlow.resolveClearDoneHint(cleared))
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(dc.clearCompleted, color = palette.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmClearDone = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(s.cancel, color = palette.onBackground)
+                }
+            },
+        )
     }
 }
 
@@ -204,7 +412,7 @@ private fun DownloadSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 4.dp),
+            .padding(start = 16.dp, end = if (actionLabel != null && onAction != null) 8.dp else 20.dp, top = 14.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -253,11 +461,14 @@ private fun DownloadTaskRow(
         Downloader.Phase.Failed -> dc.errorLabel(record.errorCode)
     }
 
+    val showCancel = onCancel != null && (record.phase == Downloader.Phase.Queued || record.phase == Downloader.Phase.Downloading)
+    val hasTrailingButtons = showCancel || onRetry != null || onRemove != null
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            // 无右侧操作按钮（如写标签/入库阶段）时留 20dp 右边距，避开细滚动条不遮挡进度条与文案。
+            .padding(start = 16.dp, end = if (hasTrailingButtons) 4.dp else 20.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TrackArtwork(record.track, size = 44)
@@ -295,8 +506,8 @@ private fun DownloadTaskRow(
                 }
             }
         }
-        if (onCancel != null && (record.phase == Downloader.Phase.Queued || record.phase == Downloader.Phase.Downloading)) {
-            IconAction(Lucide.X, palette, s.cancelDownload, onClick = onCancel)
+        if (showCancel) {
+            IconAction(Lucide.X, palette, s.cancelDownload, onClick = onCancel!!)
         }
         if (onRetry != null) {
             IconAction(Lucide.RotateCw, palette, s.retry, onClick = onRetry)

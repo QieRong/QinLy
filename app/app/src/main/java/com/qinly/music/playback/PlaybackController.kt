@@ -82,6 +82,7 @@ object PlaybackController {
         AudioEffectsEngine.init(app)
         replayGain.attach(app)
         val p = ExoPlayer.Builder(app, PlaybackSessionHelper.createAudioRenderersFactory(app, replayGain.processor))
+            .setMediaSourceFactory(playbackMediaFactory(app))
             .setHandleAudioBecomingNoisy(true) // 拔出有线耳机或断开蓝牙时自动暂停，防止意外外放
             .setWakeMode(androidx.media3.common.C.WAKE_MODE_LOCAL) // 防止国产 ROM 最小化或息屏后挂起播放与歌词同步
             .build().apply {

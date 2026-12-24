@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 按用户授权放行通用 HTTP，以兼容酷我公开接口及用户自行导入的洛雪 JS 第三方音源脚本。 -->
+<!-- 允许用户按需导入的自定义本地或兼容 HTTP 数据源正常通信（内置防私网与离线拦截仍生效）。 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

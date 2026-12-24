@@ -1,9 +1,13 @@
 package com.qinly.music.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.scrollable
@@ -12,10 +16,12 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -35,16 +41,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.i18n.LocalStrings
-import com.qinly.music.i18n.wbUi
 import com.qinly.music.playback.LyricLine
 import com.qinly.music.playback.LyricRecenterState
 import com.qinly.music.playback.LyricScrollPolicy
 import com.qinly.music.playback.Lyrics
 import com.qinly.music.playback.PlaybackController
-import com.qinly.music.i18n.ActionText
-import com.qinly.music.ui.Hints
 import com.qinly.music.ui.icons.Lucide
-import com.qinly.music.ui.screens.LyricModeToggle
 import com.qinly.music.ui.theme.AppTypography
 import com.qinly.music.ui.theme.Palette
 import com.qinly.music.ui.theme.rememberReducedMotion
@@ -69,10 +71,8 @@ internal fun LyricsPane(
     onOpenWorkbench: (() -> Unit)? = null,
 ) {
     val s = LocalStrings.current
-    val wb = s.wbUi
     val noSeek = com.qinly.music.i18n.ExtraStrings.current.noSeek
     val context = LocalContext.current
-    val actions = ActionText.current
     val reducedMotion = rememberReducedMotion()
     val showTranslation by remember(context) { AppPrefs.lyricTranslationFlow(context) }.collectAsState()
     val showRomaji by remember(context) { AppPrefs.lyricRomajiFlow(context) }.collectAsState()
@@ -84,8 +84,6 @@ internal fun LyricsPane(
     var programmaticScrolling by remember(trackId, lines) { mutableStateOf(false) }
     val outside = remember { MutableInteractionSource() }
     val timed = lines.isNotEmpty()
-    val hasRomaji = remember(lines) { Lyrics.hasRomaji(lines) }
-    val hasTranslation = remember(lines) { Lyrics.hasTranslation(lines) }
     val current = Lyrics.indexAt(lines, lyricPositionMs)
     fun collapse() { onExpandedChange(false); recenterState = recenterState.onManualRecenter() }
     BackHandler(enabled = expanded) { collapse() }
@@ -122,56 +120,13 @@ internal fun LyricsPane(
             recenterState = recenterState.onIdleRecenterTimeout()
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        if (hasRomaji || hasTranslation || (expanded && timed) || onOpenWorkbench != null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                if (hasRomaji) {
-                    LyricModeToggle(
-                        icon = Lucide.Type,
-                        checked = showRomaji,
-                        palette = palette,
-                        contentDescription = s.toggleRomaji,
-                        onCheckedChange = {
-                            AppPrefs.setShowLyricRomaji(context, it)
-                            Hints.show(if (it) actions.readingOn else actions.readingOff)
-                        },
-                    )
-                }
-                if (hasTranslation) {
-                    LyricModeToggle(
-                        icon = Lucide.Languages,
-                        checked = showTranslation,
-                        palette = palette,
-                        contentDescription = s.toggleTranslation,
-                        onCheckedChange = {
-                            AppPrefs.setShowLyricTranslation(context, it)
-                            Hints.show(if (it) actions.translationOn else actions.translationOff)
-                        },
-                    )
-                }
-                if (expanded && recenterState.browsing && timed) {
-                    IconAction(Lucide.LocateFixed, palette, s.followLyrics, tint = palette.accent,
-                        onClick = { recenterState = recenterState.onManualRecenter() })
-                }
-                if (onOpenWorkbench != null) {
-                    IconAction(
-                        icon = Lucide.SlidersHorizontal,
-                        palette = palette,
-                        contentDescription = wb.lyricWorkbenchTitle,
-                        tint = if (lyricOffsetMs != 0L) palette.accent else palette.onBackgroundMuted,
-                        onClick = onOpenWorkbench,
-                    )
-                }
-                // 回跟按钮临时出现时保持歌词视口高度，拖动中不跳行。
-                if (expanded && timed && !recenterState.browsing && !hasRomaji && !hasTranslation && onOpenWorkbench == null) Spacer(Modifier.height(48.dp))
-            }
-        }
-        BoxWithConstraints(
-            Modifier.weight(1f).fillMaxWidth().clickable(
-                onClickLabel = if (expanded) s.collapseLyrics else s.lyrics,
-            ) { if (expanded) collapse() else onExpandedChange(true) },
-            contentAlignment = Alignment.Center,
-        ) {
+    // 音译/译文/工作台统一收纳到平板顶栏单排菜单，画布仅在手动拖动浏览时右下角轻浮现回跟按钮。
+    BoxWithConstraints(
+        Modifier.fillMaxSize().clickable(
+            onClickLabel = if (expanded) s.collapseLyrics else s.lyrics,
+        ) { if (expanded) collapse() else onExpandedChange(true) },
+        contentAlignment = Alignment.Center,
+    ) {
             if (!timed && plain.isEmpty()) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(when { importFailed -> s.invalidLyrics; matching -> s.matchingLyrics; else -> s.noLyrics },
@@ -321,7 +276,29 @@ internal fun LyricsPane(
                         }
                     }
                 }
+                AnimatedVisibility(
+                    visible = expanded && recenterState.browsing && timed,
+                    enter = fadeIn(tween(if (reducedMotion) 0 else 150)),
+                    exit = fadeOut(tween(if (reducedMotion) 0 else 180)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 8.dp, bottom = 12.dp),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, palette.divider),
+                        shadowElevation = if (palette.isDark) 6.dp else 3.dp,
+                    ) {
+                        IconAction(
+                            icon = Lucide.LocateFixed,
+                            palette = palette,
+                            contentDescription = s.followLyrics,
+                            tint = palette.accent,
+                            onClick = { recenterState = recenterState.onManualRecenter() },
+                        )
+                    }
+                }
             }
         }
     }
-}

@@ -7,8 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import kotlin.coroutines.coroutineContext
 
@@ -100,7 +98,7 @@ internal class CandidatePoolCircuitBreaker(
 }
 
 /**
- * 音悦中转兜底：把酷我 rid 交给第三方中转换直链。
+ * 受控 HTTPS 中转兜底扩展点（公开版默认关闭且候选池为空）。
  *
  * 只在 KuwoSource 拿不到直链时调用，主链路与缓存策略都不动。
  * 采用「候选池 + 熔断」：单节点连续 2 次失败熔断 60 秒自动跳过，到期恢复试探；
@@ -212,28 +210,8 @@ internal object YinyueSource : MusicLinkProvider {
         }
     }
 
-    private fun get(url: String, timeoutMs: Int = DOWNLOAD_TIMEOUT_MS): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            val request = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                setRequestProperty("User-Agent", UA)
-            }
-            conn = request
-            if (request.responseCode == 200) {
-                request.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                request.errorStream?.close()
-                null
-            }
-        } catch (e: Exception) {
-            logError("get", e)
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
+    private fun get(url: String, timeoutMs: Int = DOWNLOAD_TIMEOUT_MS): String? =
+        QinlyHttp.requestTextBlocking(url, mapOf("User-Agent" to UA), timeoutMs)
 
     /** 异常日志：真机走 Logcat，纯 JVM 单测无 android.util.Log 实现时回落标准错误避免抛错。 */
     private fun logError(stage: String, e: Throwable) {

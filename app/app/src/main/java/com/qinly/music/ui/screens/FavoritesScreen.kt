@@ -37,6 +37,7 @@ import com.qinly.music.ui.components.BatchDownloadBottomBar
 import com.qinly.music.ui.components.BatchSelectionTopBar
 import com.qinly.music.ui.components.FavoriteButton
 import com.qinly.music.ui.components.OnlineTrackDownloadAction
+import com.qinly.music.ui.components.TrackListSkeleton
 import com.qinly.music.ui.components.TrackRow
 import com.qinly.music.ui.components.rememberOwnedTrackIds
 import com.qinly.music.ui.icons.Lucide
@@ -142,7 +143,7 @@ fun FavoritesScreen(
                 }
                 when {
                     granted && !scanned && tracks.isEmpty() -> item {
-                        Text(extra.loading, Modifier.padding(24.dp), color = palette.onBackgroundMuted)
+                        TrackListSkeleton(palette = palette, count = 6)
                     }
                     scanned && tracks.isEmpty() -> item {
                         EmptyBlock(
@@ -185,17 +186,15 @@ fun FavoritesScreen(
                                     onPlay(track, tracks)
                                 }
                             },
-                            trailing = {
+                            trailing = if (selecting && !isOnline) null else ({
                                 if (selecting) {
-                                    if (isOnline) {
-                                        SearchDownloadStatus(
-                                            state = dlState,
-                                            downloaded = isOwned,
-                                            palette = palette,
-                                            onCancel = { onCancelDownload(track) },
-                                            onRetry = { onRetryDownload(track) },
-                                        )
-                                    }
+                                    SearchDownloadStatus(
+                                        state = dlState,
+                                        downloaded = isOwned,
+                                        palette = palette,
+                                        onCancel = { onCancelDownload(track) },
+                                        onRetry = { onRetryDownload(track) },
+                                    )
                                 } else {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (isOnline) {
@@ -218,7 +217,7 @@ fun FavoritesScreen(
                                         )
                                     }
                                 }
-                            },
+                            }),
                         )
                     }
                 }

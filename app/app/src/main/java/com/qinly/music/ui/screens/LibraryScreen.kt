@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.qinly.music.data.UserPlaylist
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.downloadCenter
+import com.qinly.music.i18n.listeningStats
 import com.qinly.music.playback.Downloader
 import com.qinly.music.ui.adaptive.rememberWindowMetrics
 import com.qinly.music.ui.components.Hairline
@@ -60,11 +61,13 @@ internal fun LibraryScreen(
     onRecent: () -> Unit,
     onAdded: () -> Unit,
     onOpenDownloads: () -> Unit = {},
+    onOpenListeningReview: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onCreate: (String) -> Unit,
 ) {
     val s = LocalStrings.current
     val dc = s.downloadCenter
+    val ls = s.listeningStats
     val extra = com.qinly.music.i18n.ExtraStrings.current
     val tasks by Downloader.tasks.collectAsState()
     val activeCount = tasks.count { it.isActive }
@@ -139,6 +142,57 @@ internal fun LibraryScreen(
             }
             if (stacked) Column { Shortcuts(Modifier.fillMaxWidth()) }
             else Row(Modifier.fillMaxWidth()) { Shortcuts(Modifier.weight(1f)) }
+        }
+        Hairline(palette, Modifier.padding(horizontal = 16.dp).padding(top = 12.dp))
+        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+            Text(
+                text = ls.toolsSection,
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .semantics { heading() },
+                style = AppTypography.labelLarge,
+                color = palette.onBackgroundMuted,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable(role = Role.Button, onClick = onOpenListeningReview)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LineIcon(Lucide.ChartNoAxesColumn, palette, Modifier.size(20.dp), tint = palette.accent)
+                }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = ls.reviewTitle,
+                        style = AppTypography.titleMedium,
+                        color = palette.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = ls.reviewSubtitle,
+                        style = AppTypography.bodySmall,
+                        color = palette.onBackgroundMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                LineIcon(Lucide.ChevronRight, palette, tint = palette.onBackgroundMuted)
+            }
         }
     }
 

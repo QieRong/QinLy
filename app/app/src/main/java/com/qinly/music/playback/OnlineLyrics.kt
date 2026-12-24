@@ -27,7 +27,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 全球多语种联网歌词匹配（网易云含双语译文 / LRCLIB 全球库 / 酷狗 FileHash 搜词）。
+ * 全球多语种联网歌词匹配（开放社区 LRCLIB 全球库）。
  * 按语种与界面语言路由最优顺序，任一源超时、429 限流或异常时无缝回退至下一源。
  */
 internal object OnlineLyrics {
@@ -290,6 +290,8 @@ internal object OnlineLyrics {
         currentCoroutineContext().ensureActive()
         val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
         if (System.currentTimeMillis() < (retryAfterByHost[host] ?: 0L)) return Response(429)
+        if (AppPrefs.offlineOnly(context) || QinlyHttp.validateAndResolveUrl(uri.toString(), allowHttp = false) != null) return null
+        currentCoroutineContext().ensureActive()
         val connection = URL(uri.toString()).openConnection() as HttpURLConnection
         return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             // 连接和读取都是阻塞调用。切歌后在 IO 线程断开，不让主线程等待旧请求。
@@ -399,7 +401,7 @@ internal object OnlineLyrics {
         }
     }
 
-    /** 将网易云原文 LRC 与简体译文 tlyric 按时间戳合并，只挂接匹配到的译文行，避免串行。 */
+    /** 将原文 LRC 与译文按时间戳合并，只挂接匹配到的译文行，避免串行。 */
     internal fun mergeTranslatedLrc(primaryLrc: String, translatedLrc: String): String {
         if (translatedLrc.isBlank()) return primaryLrc
         val base = Lyrics.parseLrc(primaryLrc)

@@ -44,7 +44,7 @@ internal data class MusicSourceConfig(
     val displayHost: String
         get() = origin.removePrefix("https://").removePrefix("http://").trimEnd('/')
 
-    /** 对应洛雪平台代号（kw/wy/tx/kg/mg/5sing），非内置标准平台返回 null。 */
+    /** 对应兼容脚本通道代号，非内置标准通道返回 null。 */
     val platformCode: String?
         get() = when (id) {
             MusicSourceSelection.KUWO.id -> "kw"
@@ -52,7 +52,7 @@ internal data class MusicSourceConfig(
             MusicSourceSelection.QQ.id -> "tx"
             MusicSourceSelection.KUGOU.id -> "kg"
             MusicSourceSelection.MIGU.id -> "mg"
-            MusicSourceSelection.FIVESING.id -> "5sing"
+            MusicSourceSelection.FIVESING.id -> "orig"
             else -> null
         }
 
@@ -102,9 +102,9 @@ internal data class MusicSourceConfig(
             }
             if (json.optInt("version") != 1) return null
             val id = json.optString("id").takeIf(idPattern::matches) ?: return null
-            val name = (json.opt("name") as? String)?.trim()?.takeIf {
-                it.length in 1..48 && it.none(Char::isISOControl)
-            } ?: return null
+            if (!json.isNull("name") && json.opt("name") !is String) return null
+            val name = if (json.isNull("name")) "" else json.optString("name").trim()
+            if (name.length > 48 || name.any(Char::isISOControl)) return null
             val uri = httpsUri(json.optString("baseUrl").trim()) ?: return null
             if (uri.rawQuery != null || uri.rawPath !in listOf("", "/")) return null
             val origin = "https://${uri.host.lowercase()}" + if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
@@ -142,124 +142,6 @@ internal data class MusicSourceConfig(
     }
 }
 
-internal data class MusicSourceSelection(
-    val configs: List<MusicSourceConfig> = emptyList(),
-    val selectedId: String? = null,
-    val enabledBuiltins: Set<String> = emptySet(),
-    val deletedBuiltins: Set<String> = emptySet(),
-    val disabledUnlockedBuiltins: Set<String> = emptySet(),
-    val lxSources: List<LxSourceEntry> = emptyList(),
-    val activeLxSourceId: String? = null,
-    val loadingResolverId: String? = null,
-) {
-    /** 当前激活的洛雪 JS 音源（仅单选激活，确保解析链路确定、无盲目并发风暴）。 */
-    val activeLxSource: LxSourceEntry?
-        get() = lxSources.firstOrNull { it.id == activeLxSourceId }
-
-    /** 设置页中可见的自带音源（已删除的不展示；全部默认关闭）。 */
-    val visibleBuiltins: List<MusicSourceConfig>
-        get() = ALL_BUILTINS.filterNot { it.id in deletedBuiltins }
-
-    /** v0.6.1：不再由外部源自动额外解锁 E/F 通道，默认通道固定为自带 A~D，其余音源由用户自增导入。 */
-    val unlockedExtraChannels: List<MusicSourceConfig>
-        get() = emptyList()
-
-    /** 音源管理页默认通道列表：固定按 A → B → C → D 顺序展示。 */
-    val visibleCatalogChannels: List<MusicSourceConfig>
-        get() = visibleBuiltins
-
-    /**
-     * 搜索页当前可用的全部曲库源（默认自带 A→B→C→D + 用户自增导入源）：
-     * 1. 用户开启的自带默认通道（A~D）以及被激活外部源支持且未手动关闭的 A~D 通道；
-     * 2. 用户导入的自定义 v1 JSON 源（按源自身名称展示）。
-     */
-    val activeSearchSources: List<MusicSourceConfig>
-        get() {
-            val out = linkedMapOf<String, MusicSourceConfig>()
-            val lx = activeLxSource
-            for (cfg in ALL_BUILTINS) {
-                val lxSupported = lx != null && cfg.platformCode?.let(lx::supportsPlatform) == true
-                val include = (cfg.id !in deletedBuiltins && cfg.id in enabledBuiltins) ||
-                    (lxSupported && cfg.id !in disabledUnlockedBuiltins)
-                if (include) out[cfg.id] = cfg
-            }
-            configs.forEach { out[it.id] = it }
-            return out.values.toList()
-        }
-
-    /** 兼容既有字段：返回当前可检索音源集合。 */
-    val available: List<MusicSourceConfig> get() = activeSearchSources
-
-    /** 是否至少开启了一个在线音源（内置启用、洛雪 JS 激活或导入 v1 JSON）。 */
-    val hasAnyOnlineSource: Boolean get() = activeSearchSources.isNotEmpty()
-
-    /** 当前搜索页选中的音源配置（无任何启用源时为 null）。 */
-    val selected: MusicSourceConfig?
-        get() = activeSearchSources.firstOrNull { it.id == selectedId } ?: activeSearchSources.firstOrNull()
-
-    fun isBuiltinEnabled(id: String): Boolean = id in enabledBuiltins && id !in deletedBuiltins
-
-    /** 通道是否在搜索页处于开启态（A~D 看自带启用或洛雪解锁未关闭；E/F 看洛雪解锁且未手动关闭）。 */
-    fun isChannelEnabled(cfg: MusicSourceConfig): Boolean {
-        val isBase = ALL_BUILTINS.any { it.id == cfg.id }
-        val lxSupported = activeLxSource?.let { lx -> cfg.platformCode?.let(lx::supportsPlatform) == true } == true
-        return if (isBase) {
-            isBuiltinEnabled(cfg.id) || (lxSupported && cfg.id !in disabledUnlockedBuiltins)
-        } else {
-            lxSupported && cfg.id !in disabledUnlockedBuiltins
-        }
-    }
-
-    companion object {
-        val KUWO = MusicSourceConfig(
-            "builtin:kuwo", "A", "https://search.kuwo.cn",
-            "/r.s", "/anti.s", "/anti.s", null,
-        )
-        val NET_EASE = MusicSourceConfig(
-            "builtin:netease", "B", "https://music.163.com",
-            "/api/search/get/web", "/api/song/enhance/player/url/v1", "/api/song/enhance/player/url/v1", null,
-        )
-        val KUGOU = MusicSourceConfig(
-            "builtin:kugou", "C", "https://songsearch.kugou.com",
-            "/song_search_v2", "/app/i/getSongInfo.php", "/app/i/getSongInfo.php", null,
-        )
-        val FIVESING = MusicSourceConfig(
-            "builtin:fivesing", "D", "https://search.5sing.kugou.com",
-            "/home/json", "/song/getSongUrl", "/song/getSongUrl", null,
-        )
-        val QQ = MusicSourceConfig(
-            "builtin:qq", "E", "https://u.y.qq.com",
-            "/cgi-bin/musics.fcg", "/cgi-bin/musics.fcg", null, null,
-        )
-        val MIGU = MusicSourceConfig(
-            "builtin:migu", "F", "https://pd.musicapp.migu.cn",
-            "/MIGUM2.0/v1.0/content/search_all.do", "/MIGUM2.0/v1.0/content/search_all.do", null, null,
-        )
-
-        /** 音源管理页内置自带源：仅保留免登录可直播可直下的 A~D 通道；E/F 在激活对应自定义解析源后自动解锁。 */
-        val ALL_BUILTINS: List<MusicSourceConfig> = listOf(KUWO, NET_EASE, KUGOU, FIVESING)
-
-        /** 全部标准通道定义（含需解析源解锁的 E/F），供曲目 ID 反查与洛雪 JS 平台路由使用。 */
-        val ALL_PLATFORMS: List<MusicSourceConfig> = listOf(KUWO, NET_EASE, KUGOU, FIVESING, QQ, MIGU)
-
-        fun builtinForPlatform(platform: String): MusicSourceConfig? = when (platform.lowercase()) {
-            "kw" -> KUWO
-            "wy" -> NET_EASE
-            "tx", "qq" -> QQ
-            "kg" -> KUGOU
-            "mg" -> MIGU
-            "5sing" -> FIVESING
-            else -> null
-        }
-
-        /** 将洛雪脚本声明的支持平台列表规范化为 A → B → C → D → E → F 字母序代号。 */
-        fun orderedDisplayCodes(platforms: List<String>): List<String> {
-            val normalized = platforms.mapNotNull { builtinForPlatform(it)?.id }.toSet()
-            return ALL_PLATFORMS.filter { it.id in normalized }.map { it.displayCode }
-        }
-    }
-}
-
 internal object MusicSourcePrefs {
     private const val CONFIGS = "imported_music_sources"
     private const val SELECTED = "selected_music_source"
@@ -267,7 +149,6 @@ internal object MusicSourcePrefs {
     private const val DELETED_BUILTINS = "deleted_builtin_sources_v2"
     private const val DISABLED_UNLOCKED = "disabled_unlocked_sources_v2"
     private const val MAX_FILE_BYTES = 32 * 1024
-    private const val MAX_SOURCES = 24
     private const val MAX_REDIRECTS = 5
     private val state = MutableStateFlow(MusicSourceSelection())
     private var loaded = false
@@ -299,7 +180,7 @@ internal object MusicSourcePrefs {
             state.value = MusicSourceSelection(
                 configs = configs,
                 selectedId = selectedId,
-                enabledBuiltins = enabledBuiltins - deletedBuiltins,
+                enabledBuiltins = (enabledBuiltins + listOfNotNull(activeLx)) - deletedBuiltins,
                 deletedBuiltins = deletedBuiltins,
                 disabledUnlockedBuiltins = disabledUnlocked,
                 lxSources = lxList,
@@ -356,7 +237,9 @@ internal object MusicSourcePrefs {
 
     private suspend fun installLxScript(context: Context, rawScript: String, sourceUrl: String?): ImportResult {
         val header = LxSourceStore.parseHeader(rawScript)
-        val id = LxSourceStore.stableId(sourceUrl, header.name)
+        val unnamed = header.name == "LX Source"
+        val id = LxSourceStore.stableId(sourceUrl, if (unnamed && sourceUrl == null) rawScript else header.name)
+        if (!observe(context).value.acceptsScript(id)) return ImportResult.Full
         val tempEntry = LxSourceEntry(
             id = id,
             name = header.name,
@@ -379,16 +262,16 @@ internal object MusicSourcePrefs {
             qualities = report.qualities,
             actions = if (report.actions.isNotEmpty()) report.actions else listOf("musicUrl"),
         )
-        if (!LxSourceStore.writeScript(context, id, rawScript)) return ImportResult.Invalid
-        var updated = false
-        synchronized(this) {
+        // 并发导入在同一把锁内复核名额，满额不写残留文件。
+        return synchronized(this) {
             val current = observe(context).value
-            val exists = current.lxSources.any { it.id == id }
-            if (!exists && current.lxSources.size >= MAX_SOURCES) return ImportResult.Full
-            updated = exists
-            save(context, current.withResolver(finalEntry, activate = true))
+            if (!current.acceptsScript(id)) return ImportResult.Full
+            val previous = current.lxSources.find { it.id == id }
+            val named = if (unnamed) finalEntry.copy(name = previous?.name ?: current.nextSourceName()) else finalEntry
+            if (!LxSourceStore.writeScript(context, id, rawScript)) return ImportResult.Invalid
+            save(context, current.withResolver(named, activate = true))
+            ImportResult.LxImported(named, updated = previous != null, initialized = report.ok)
         }
-        return ImportResult.LxImported(finalEntry, updated = updated, initialized = report.ok)
     }
 
     /** 首次选择或连接测试时才取脚本。测试只登记真实能力，不切换正在使用的解析器。 */
@@ -464,7 +347,7 @@ internal object MusicSourcePrefs {
 
         val lxTargets = snapshot.lxSources.filter { PresetResolver.find(it.id) == null || it.id == snapshot.activeLxSourceId }
         val v1Targets = snapshot.configs.filter { !it.sourceUrl.isNullOrBlank() }
-        val builtinCount = snapshot.enabledBuiltins.size
+        val builtinCount = snapshot.visibleBuiltins.count { snapshot.isBuiltinEnabled(it.id) }
         val totalTargets = lxTargets.size + v1Targets.size + (if (lxTargets.isEmpty() && v1Targets.isEmpty()) builtinCount else 0)
         if (totalTargets == 0) return@withContext RefreshResult(total = 0, updated = 0, failed = 0)
 
@@ -495,7 +378,7 @@ internal object MusicSourcePrefs {
             }
             val header = LxSourceStore.parseHeader(raw)
             val candidate = entry.copy(
-                name = header.name,
+                name = header.name.takeUnless { it == "LX Source" } ?: entry.name,
                 description = header.description,
                 version = header.version,
                 author = header.author,
@@ -534,7 +417,7 @@ internal object MusicSourcePrefs {
             if (parsed != null) {
                 synchronized(this@MusicSourcePrefs) {
                     val cur = observe(context).value
-                    val nextConfigs = cur.configs.map { if (it.id == cfg.id) parsed else it }
+                    val nextConfigs = cur.configs.map { if (it.id == cfg.id) parsed.copy(name = parsed.name.ifBlank { it.name }) else it }
                     save(context, cur.copy(configs = nextConfigs))
                 }
                 updatedCount++
@@ -622,6 +505,9 @@ internal object MusicSourcePrefs {
             var conn: HttpURLConnection? = null
             try {
                 val uri = MusicSourceConfig.httpOrHttpsUri(currentUrl) ?: return null
+                if (QinlyHttp.validateAndResolveUrl(currentUrl, allowHttp = true, allowPrivateHosts = false) != null) {
+                    return null
+                }
                 conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 20_000
@@ -660,26 +546,42 @@ internal object MusicSourcePrefs {
     }
 
     @Synchronized
-    private fun install(context: Context, config: MusicSourceConfig): ImportResult {
+    private fun install(context: Context, incoming: MusicSourceConfig): ImportResult {
         val current = observe(context).value
-        val result = importResult(current.configs, config)
+        val config = if (incoming.name.isNotBlank()) incoming else incoming.copy(
+            name = current.configs.find { it.id == incoming.id }?.name ?: current.nextSourceName(),
+        )
+        val result = importResult(current.configs, config, current.userScriptCount)
         val configs = when (result) {
             ImportResult.Imported -> current.configs + config
             ImportResult.Updated -> current.configs.map { if (it.id == config.id) config else it }
             else -> return result
         }
-        save(context, current.copy(configs = configs, selectedId = config.id))
+        save(context, current.copy(
+            configs = configs, selectedId = config.id, activeLxSourceId = null,
+            disabledUnlockedBuiltins = current.disabledUnlockedBuiltins - config.id,
+        ))
         return result
     }
 
-    internal fun importResult(configs: List<MusicSourceConfig>, config: MusicSourceConfig): ImportResult {
+    internal fun importResult(configs: List<MusicSourceConfig>, config: MusicSourceConfig, userScripts: Int = 0): ImportResult {
         val existing = configs.firstOrNull { it.id == config.id }
         return when {
             existing != null && existing.origin != config.origin -> ImportResult.Conflict
             existing != null -> ImportResult.Updated
-            configs.size >= MAX_SOURCES -> ImportResult.Full
+            configs.size + userScripts >= MAX_USER_SOURCES -> ImportResult.Full
             else -> ImportResult.Imported
         }
+    }
+
+    @Synchronized
+    fun changeOption(context: Context, key: String, enabled: Boolean, select: Boolean = false) {
+        val current = observe(context).value
+        if (current.loadingResolverId != null) return
+        val next = current.changeOption(key, enabled, select)
+        if (next == current) return
+        if (current.activeLxSourceId != null && next.activeLxSourceId == null) LxJsEngine.release()
+        save(context, next)
     }
 
     @Synchronized
@@ -695,6 +597,7 @@ internal object MusicSourcePrefs {
         val current = observe(context).value
         save(context, current.copy(
             configs = current.configs.filterNot { it.id == id },
+            disabledUnlockedBuiltins = current.disabledUnlockedBuiltins - id,
             selectedId = current.selectedId.takeUnless { it == id },
         ))
     }

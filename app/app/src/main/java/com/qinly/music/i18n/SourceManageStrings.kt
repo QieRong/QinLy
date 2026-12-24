@@ -1,6 +1,7 @@
 package com.qinly.music.i18n
 
 import com.qinly.music.data.MusicSourceConfig
+import com.qinly.music.data.SourceOption
 
 /** 音源管理、自定义解析源、多源匿名通道与发现空态的六语种文案（UI 绝不出现商业平台实名）。 */
 internal data class SourceManageStrings(
@@ -53,7 +54,7 @@ private fun anonymousChannelCode(code: String): String = when (code.lowercase())
     "kw" -> "A"
     "wy" -> "B"
     "kg" -> "C"
-    "5sing" -> "D"
+    "orig" -> "D"
     "tx", "qq" -> "E"
     "mg" -> "F"
     else -> code.uppercase()
@@ -254,3 +255,9 @@ internal val AppStrings.sourceManage: SourceManageStrings
             poweredByLx = { name -> "Resolver: $name" },
         )
     }
+
+internal fun AppStrings.sourceOptionLabel(option: SourceOption): String {
+    val raw = option.resolver?.let { resolverName(it) } ?: catalogSourceLabel(option.config)
+    val label = if (raw.matches(Regex("音源 [E-Z]"))) musicSourceName(raw.takeLast(1)) else raw
+    return if (option.ordinal > 1) "$label · ${option.ordinal}" else label
+}

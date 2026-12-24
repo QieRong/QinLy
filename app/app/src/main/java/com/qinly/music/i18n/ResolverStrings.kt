@@ -10,8 +10,8 @@ internal data class ResolverStrings(
 
 internal val AppStrings.resolvers: ResolverStrings
     get() = when (this) {
-        ZhStrings -> ResolverStrings("脚本内容已变更，未通过校验", "外部音源初始化失败，请重试或切换音源")
-        ZhHantStrings -> ResolverStrings("腳本內容已變更，未通過驗證", "外部音源初始化失敗，請重試或切換來源")
+        ZhStrings -> ResolverStrings("脚本内容已变更，未通过校验", "解析源初始化失败，请重试或切换音源")
+        ZhHantStrings -> ResolverStrings("腳本內容已變更，未通過驗證", "解析來源初始化失敗，請重試或切換來源")
         JaStrings -> ResolverStrings("スクリプトが変更され、検証に失敗しました", "初期化できません。再試行するか別のソースを選択してください")
         KoStrings -> ResolverStrings("스크립트가 변경되어 검증에 실패했습니다", "초기화에 실패했습니다. 다시 시도하거나 다른 소스를 선택하세요")
         EsStrings -> ResolverStrings("El script ha cambiado y no pasó la verificación", "No se pudo iniciar. Reintenta o elige otra fuente")

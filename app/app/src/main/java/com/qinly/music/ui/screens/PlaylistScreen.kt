@@ -67,6 +67,7 @@ import com.qinly.music.playback.Downloader
 import com.qinly.music.ui.LocalAudioCatalog
 import com.qinly.music.ui.components.IconAction
 import com.qinly.music.ui.components.ScrollableListInternal
+import com.qinly.music.ui.components.TrackListSkeleton
 import com.qinly.music.ui.components.TrackRow
 import com.qinly.music.ui.components.rememberScrollAssistState
 import com.qinly.music.ui.icons.Lucide
@@ -165,6 +166,9 @@ internal fun PlaylistScreen(
                         val isOnline = track.source != TrackSource.Local
                         val isOwned = isOnline && (track.id in ownedIds || dlState?.phase == Downloader.Phase.Done)
                         val canSelect = track.id in selectableIds
+                        // 按实际可见尾控件判定：只读歌单下的本地曲目及已下载在线曲目传 null，保留右侧 20dp 安全留白避让细滚动条。
+                        val showDownloadAction = isOnline && (!isOwned || (dlState?.phase != null && dlState.phase != Downloader.Phase.Done))
+                        val hasTrailing = if (selecting) isOnline else (showDownloadAction || !readOnly)
                         val landingAlpha by animateFloatAsState(
                             targetValue = if (landing == headerCount + idx) 0.14f else 0f,
                             animationSpec = tween(500),
@@ -191,20 +195,18 @@ internal fun PlaylistScreen(
                                 }
                             },
                             playlistLayout = layout,
-                            trailing = {
+                            trailing = if (!hasTrailing) null else ({
                                 if (selecting) {
-                                    if (isOnline) {
-                                        SearchDownloadStatus(
-                                            state = dlState,
-                                            downloaded = isOwned,
-                                            palette = palette,
-                                            onCancel = { onCancelDownload(track) },
-                                            onRetry = { onRetryDownload(track) },
-                                        )
-                                    }
-                                } else if (isOnline || !readOnly) {
+                                    SearchDownloadStatus(
+                                        state = dlState,
+                                        downloaded = isOwned,
+                                        palette = palette,
+                                        onCancel = { onCancelDownload(track) },
+                                        onRetry = { onRetryDownload(track) },
+                                    )
+                                } else {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (isOnline) {
+                                        if (showDownloadAction) {
                                             OnlineTrackDownloadAction(
                                                 track = track,
                                                 state = dlState,
@@ -223,7 +225,7 @@ internal fun PlaylistScreen(
                                         }
                                     }
                                 }
-                            },
+                            }),
                         )
                     }
                 }
@@ -251,10 +253,14 @@ internal fun PlaylistScreen(
                     }
                 } else if (tracks.isEmpty()) {
                     item {
-                        Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            val waiting = emptyMessage == extra.loading
-                            Text(emptyMessage ?: s.emptyPlaylist, color = palette.onBackgroundMuted)
-                            if (!waiting) TextButton(onClick = onOpenLocal) { Text(s.goLocal, color = palette.accent) }
+                        val waiting = emptyMessage == extra.loading
+                        if (waiting) {
+                            TrackListSkeleton(palette = palette, count = 6)
+                        } else {
+                            Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(emptyMessage ?: s.emptyPlaylist, color = palette.onBackgroundMuted)
+                                TextButton(onClick = onOpenLocal) { Text(s.goLocal, color = palette.accent) }
+                            }
                         }
                     }
                 }

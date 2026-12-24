@@ -7,6 +7,8 @@ import com.qinly.music.i18n.JaStrings
 import com.qinly.music.i18n.KoStrings
 import com.qinly.music.i18n.ZhHantStrings
 import com.qinly.music.i18n.ZhStrings
+import com.qinly.music.i18n.downloadCenter
+import com.qinly.music.i18n.listeningStats
 import com.qinly.music.i18n.localManage
 import com.qinly.music.i18n.wbUi
 import com.qinly.music.playback.EqPreset
@@ -106,13 +108,25 @@ class BackupManagerTest {
         for (locale in locales) {
             val wb = locale.wbUi
             val lm = locale.localManage
+            val dc = locale.downloadCenter
+            val ls = locale.listeningStats
             val texts = listOf(
                 wb.lyricWorkbenchTitle, wb.lyricSourceManual, wb.lyricSourceOnline,
                 wb.offlineModeTitle, wb.offlineModeBanner, wb.cacheSavedProtectedHint,
                 wb.cacheTempClearConfirmBody, wb.backupTitle, wb.backupExportAction,
                 wb.backupRestoreAction, wb.backupStrategyMergeTitle, wb.backupStrategyOverwriteTitle,
+                wb.backupRollbackFailed, wb.backupTooLarge, wb.backupOverwriteStats,
                 lm.linkedFoldersTitle, lm.linkedFoldersLimitHint, lm.rescanLibrary,
                 lm.durationFilter30s, lm.durationFilter60s,
+                dc.removeRecordTitle, dc.removeRecordOnlyHint, dc.alsoDeleteLocalFile,
+                dc.clearCompletedTitle, dc.clearCompletedConfirmBody, dc.recordRemoved,
+                dc.recordAndFileDeleted, dc.completedCleared,
+                ls.toolsSection, ls.reviewTitle, ls.reviewSubtitle, ls.rangeMonth,
+                ls.range90Days, ls.rangeAll, ls.totalPlaysLabel, ls.totalTimeLabel,
+                ls.activeHoursTitle, ls.topTracksTitle, ls.topArtistsTitle, ls.privacyFooter,
+                ls.emptyTitle, ls.emptyHint, ls.clearAction, ls.clearConfirmTitle,
+                ls.clearConfirmBody, ls.clearDone, ls.clearFailed,
+                ls.backupStatsCount(12),
             )
             texts.forEach { text ->
                 assertTrue("Expected non-blank localized text", text.isNotBlank())
@@ -144,9 +158,11 @@ class BackupManagerTest {
             assertTrue("Expected non-blank version history title for $lang", title.isNotBlank())
             val notes = VersionHistoryData.notesFor(lang)
             assertTrue("Expected non-empty version history for $lang", notes.isNotEmpty())
-            assertEquals("v0.6.1", notes.first().version)
-            assertTrue(notes.any { it.version == "v0.6.0" })
-            assertTrue(notes.any { it.version == "v0.5.1" })
+            assertEquals("v0.7.0.1", notes.first().version)
+            assertTrue(notes.any { it.version == "v0.6.1.0" })
+            assertTrue(notes.any { it.version == "v0.6.0.0" })
+            assertTrue(notes.any { it.version == "v0.5.1.0" })
+            assertTrue(notes.all { Regex("""^v\d+\.\d+\.\d+\.\d+$""").matches(it.version) })
             assertTrue("Missing localized release notes for $lang", latestHighlights.add(notes.first().highlights.first()))
             assertTrue(VersionHistoryData.itemCountLabel(lang, 3).isNotBlank())
             assertTrue(StreamQualityLabels.titleFor(lang).isNotBlank())
@@ -271,5 +287,112 @@ class BackupManagerTest {
         }
         assertEquals(null, BackupManager.readUtf8Limited(hugeStream, maxBytes = 10_000))
         assertTrue("超过上限后应立刻终止读取，避免 OOM", bytesRead < 32_768)
+    }
+
+    @Test
+    fun backupStreamsAllListeningRecordsAndStaysBackwardCompatible() {
+        val records = listOf(
+            ListeningRecord("t1", "稻香", "周杰伦", 1_766_000_000_000L, 180_000L),
+            ListeningRecord("t2", "晴天", "周杰伦", 1_766_000_300_000L, 210_000L),
+        )
+        val payload = BackupPayload(
+            appVersion = "0.7.0.1",
+            exportedAtMs = 1_766_100_000_000L,
+            listeningRecords = records,
+        )
+        val encoded = BackupManager.encode(payload, pretty = false)
+        val parsed = BackupManager.decode(encoded)
+        assertTrue(parsed is BackupParseResult.Valid)
+        assertEquals(records, (parsed as BackupParseResult.Valid).payload.listeningRecords)
+
+        // 超过原有 8000 条上限也应完整往返，不静默截断。
+        val huge = (1..8_050).map { i ->
+            ListeningRecord("id-$i", "Song $i", "Artist", 1_700_000_000_000L + i * 60_000L, 45_000L)
+        }
+        val bytes = java.io.ByteArrayOutputStream()
+        BackupManager.writeLimited(payload.copy(listeningRecords = huge)) { bytes }
+        val streamed = BackupManager.decode(bytes.toString("UTF-8")) as BackupParseResult.Valid
+        assertEquals(huge, streamed.payload.listeningRecords)
+        var opened = false
+        val failure = runCatching {
+            BackupManager.writeLimited(payload, 100) { opened = true; bytes }
+        }.exceptionOrNull()
+        assertTrue(failure is BackupTooLarge && !opened)
+
+        // 旧版备份缺少 listeningRecords 字段时应无损解码为空列表
+        val legacyBody = linkedMapOf<String, Any?>(
+            "playlists" to emptyList<Any>(),
+            "favorites" to linkedMapOf("ids" to emptyList<Any>()),
+            "songEdits" to emptyList<Any>(),
+            "settings" to linkedMapOf("lang" to "zh"),
+        )
+        val legacyChecksum = BackupManager.sha256Hex(BackupJson.stringify(legacyBody, pretty = false))
+        val legacyJson = BackupJson.stringify(
+            linkedMapOf(
+                "schemaVersion" to 1,
+                "app" to "Qinly",
+                "appVersion" to "0.6.1",
+                "exportedAt" to 1_766_000_000_000L,
+                "checksumSha256" to legacyChecksum,
+                "body" to legacyBody,
+            ),
+            pretty = false,
+        )
+        val legacyParsed = BackupManager.decode(legacyJson)
+        assertTrue(legacyParsed is BackupParseResult.Valid)
+        val legacy = (legacyParsed as BackupParseResult.Valid).payload
+        assertTrue(legacy.listeningRecords.isEmpty() && !legacy.hasListeningRecords)
+        val dir = java.nio.file.Files.createTempDirectory("history-restore").toFile()
+        try {
+            val store = ListeningStatsStore(java.io.File(dir, "records"))
+            assertTrue(store.append(records.first()))
+            assertTrue(BackupManager.restoreListening(store, legacy, true, store.revision.value))
+            assertEquals(records.take(1), store.readAll())
+            val empty = payload.copy(listeningRecords = emptyList())
+            val before = store.revision.value
+            assertTrue(store.append(records.last()))
+            assertTrue(!BackupManager.restoreListening(store, empty, true, before))
+            assertEquals(records, store.readAll())
+            assertTrue(BackupManager.restoreListening(store, empty, true, store.revision.value))
+            assertTrue(store.readAll().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rollbackContinuesAfterFailureAndReportsPartialRecovery() = kotlinx.coroutines.runBlocking {
+        var completed = false
+        val outcome = BackupManager.restoreTransaction(
+            { error("write") }, { error("rollback") }, { completed = true },
+        )
+        assertTrue(!outcome.ok && outcome.rollbackFailed && completed)
+        val restored = BackupManager.restoreTransaction({ error("write") }, {})
+        assertTrue(!restored.ok && !restored.rollbackFailed)
+    }
+
+    @Test
+    fun rejectsInvalidHistoryAndOversizedRestoreWithoutReplacingLocalData() {
+        val nested = "[".repeat(100) + "0" + "]".repeat(100)
+        assertTrue(BackupJson.parseObject("{\"body\":" + nested + "}") == null)
+        val body = mapOf("listeningRecords" to listOf(listOf("missing-fields")))
+        val json = BackupJson.stringify(
+            mapOf(
+                "schemaVersion" to 1, "app" to "Qinly", "body" to body,
+                "checksumSha256" to BackupManager.sha256Hex(BackupJson.stringify(body)),
+            ),
+        )
+        assertTrue(BackupManager.decode(json) is BackupParseResult.InvalidFormat)
+        val dir = java.nio.file.Files.createTempDirectory("bounded-restore").toFile()
+        try {
+            val store = ListeningStatsStore(java.io.File(dir, "records"), maxFileBytes = 128)
+            val previous = ListeningRecord("1", "A", "B", 1L, 35_000L)
+            assertTrue(store.append(previous))
+            val payload = BackupPayload(listeningRecords = listOf(previous.copy(title = "x".repeat(129))))
+            assertTrue(!BackupManager.restoreListening(store, payload, true, store.revision.value))
+            assertEquals(listOf(previous), store.snapshot())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
