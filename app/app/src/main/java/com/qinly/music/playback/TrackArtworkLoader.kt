@@ -151,7 +151,7 @@ internal suspend fun loadTrackArtwork(
     } ?: artworkSlots.withPermit {
         albumUris().firstNotNullOfOrNull { cachedLocalArtwork(context, it, false, pixels) }
     } ?: run {
-        // 本地无自选/内嵌/同专辑图时，自动走官方公开封面检索并持久化磁盘缓存。
+        // 本地无自选/内嵌/同专辑图时，自动走开放封面服务联网补图并持久化磁盘缓存。
         val display = SongEdits.get(context, track)?.applyTo(track) ?: track
         val onlineKey = "online:${track.id}:${display.title}:${display.artist}:$pixels"
         pool.get(onlineKey)?.bitmap ?: OnlineArtwork.fetchOrLoad(context, display)

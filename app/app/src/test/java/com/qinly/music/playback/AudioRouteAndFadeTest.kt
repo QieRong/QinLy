@@ -31,11 +31,11 @@ class AudioRouteAndFadeTest {
         val speaker = AudioRouteMonitor.DeviceSnapshot(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, "Speaker")
         val wired = AudioRouteMonitor.DeviceSnapshot(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, "3.5mm")
         val usb = AudioRouteMonitor.DeviceSnapshot(AudioDeviceInfo.TYPE_USB_HEADSET, "USB-C DAC")
-        val bt = AudioRouteMonitor.DeviceSnapshot(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "Bluetooth Buds")
+        val bt = AudioRouteMonitor.DeviceSnapshot(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "Xiaomi Buds 5")
 
         val pickedBt = AudioRouteMonitor.pickActiveRoute(listOf(speaker, wired, usb, bt))
         assertEquals(AudioOutputType.Bluetooth, pickedBt.type)
-        assertEquals("Bluetooth Buds", pickedBt.deviceName)
+        assertEquals("Xiaomi Buds 5", pickedBt.deviceName)
         assertTrue(pickedBt.isExternal)
 
         val pickedUsb = AudioRouteMonitor.pickActiveRoute(listOf(speaker, wired, usb))

@@ -1,6 +1,7 @@
 package com.qinly.music.i18n
 
 import com.qinly.music.data.LxSourceEntry
+import com.qinly.music.data.PresetResolver
 import com.qinly.music.data.ResolverResult
 
 internal data class ResolverStrings(
@@ -25,5 +26,6 @@ internal fun AppStrings.resolverError(result: ResolverResult): String? = when (r
     ResolverResult.Changed -> resolvers.changed
     ResolverResult.Unavailable -> musicSourceLinkUnavailable
     ResolverResult.Invalid -> resolvers.invalid
+    ResolverResult.QuotaFull -> musicSourcesFull
     ResolverResult.Ready, ResolverResult.Busy -> null
 }

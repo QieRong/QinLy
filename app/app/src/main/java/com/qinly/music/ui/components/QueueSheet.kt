@@ -378,15 +378,8 @@ private fun QueueRow(
     val s = LocalStrings.current
     val extra = ExtraStrings.current
     val remove by rememberUpdatedState(onRemove)
+    val rowScope = rememberCoroutineScope()
     val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart) {
-                // 只触发删除，不让它停在被 dismiss 的状态：
-                // 那一行同时会从队列移除，若进了 dismissed，前景没了、背景会留在原地
-                remove()
-            }
-            false
-        },
         positionalThreshold = { distance -> distance * 0.35f },
     )
     val context = LocalContext.current
@@ -407,6 +400,13 @@ private fun QueueRow(
     SwipeToDismissBox(
         state = dismissState,
         enableDismissFromStartToEnd = false,
+        // 快速左滑删除后立即复位到 Settled，避免复用的槽位停留在已滑动状态露出背景。
+        onDismiss = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                remove()
+                rowScope.launch { dismissState.snapTo(SwipeToDismissBoxValue.Settled) }
+            }
+        },
         modifier = modifier
             .zIndex(if (dragging || visualDragOffset.value != 0f) 1f else 0f)
             .drawWithContent {

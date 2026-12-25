@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -64,9 +65,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.qinly.music.data.AppPrefs
+import com.qinly.music.data.BackupLocalMatchPlan
 import com.qinly.music.data.BackupManager
+import com.qinly.music.data.BackupMatchSkipReason
 import com.qinly.music.data.BackupTooLarge
-import com.qinly.music.data.BackupMatchPreview
 import com.qinly.music.data.BackupParseResult
 import com.qinly.music.data.BackupPayload
 import com.qinly.music.data.RestoreStrategy
@@ -133,7 +135,9 @@ internal fun BackupRestoreScreen(
     var exporting by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
     var restoring by remember { mutableStateOf(false) }
-    var pendingPreview by remember { mutableStateOf<Pair<BackupPayload, BackupMatchPreview>?>(null) }
+    var pendingPreview by remember { mutableStateOf<Pair<BackupPayload, BackupLocalMatchPlan>?>(null) }
+    val hasLocalPermission = catalog.canRead || catalog.tracks != null
+    val isCatalogReady = catalog.tracks != null && !catalog.scanning
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -183,10 +187,15 @@ internal fun BackupRestoreScreen(
             reading = false
             when (parseResult) {
                 is BackupParseResult.Valid -> {
-                    val preview = withContext(Dispatchers.Default) {
-                        BackupManager.previewLocalMatch(parseResult.payload, localTracks)
+                    val plan = withContext(Dispatchers.Default) {
+                        BackupManager.previewLocalMatchPlan(
+                            payload = parseResult.payload,
+                            localCatalog = localTracks,
+                            catalogReady = isCatalogReady,
+                            hasPermission = hasLocalPermission,
+                        )
                     }
-                    pendingPreview = parseResult.payload to preview
+                    pendingPreview = parseResult.payload to plan
                 }
                 is BackupParseResult.UnsupportedVersion ->
                     Hints.show(wb.backupUnsupportedVersion(parseResult.version), tone = HintTone.Error)
@@ -345,32 +354,53 @@ internal fun BackupRestoreScreen(
         }
     }
 
-    pendingPreview?.let { (payload, matchPreview) ->
+    pendingPreview?.let { (payload, matchPlan) ->
         BackupRestorePreviewDialog(
             palette = palette,
             payload = payload,
-            matchPreview = matchPreview,
+            matchPlan = matchPlan,
             restoring = restoring,
             onDismiss = { if (!restoring) pendingPreview = null },
-            onConfirm = { strategy ->
+            onConfirm = { strategy, restoreSettings ->
                 if (restoring) return@BackupRestorePreviewDialog
                 restoring = true
                 scope.launch {
+                    val latestTracks = catalog.tracks.orEmpty()
+                    val latestReady = catalog.tracks != null && !catalog.scanning
+                    val latestPerm = catalog.canRead || catalog.tracks != null
                     val outcome = BackupManager.restore(
                         context = context,
                         rawPayload = payload,
-                        localCatalog = localTracks,
+                        localCatalog = latestTracks,
                         strategy = strategy,
                         onApplyTheme = onApplyTheme,
                         onApplyLang = onApplyLang,
+                        restoreSettings = restoreSettings,
+                        matchPlan = matchPlan,
+                        catalogReady = latestReady,
+                        hasPermission = latestPerm,
                     )
                     restoring = false
-                    pendingPreview = null
-                    if (outcome.ok) {
-                        Hints.show(wb.backupRestoreSuccess(outcome.playlistsCount, outcome.favoritesCount, outcome.editsCount))
+                    if (outcome.catalogChanged) {
+                        // 提交前曲库变化时重算匹配表并留停弹窗，要求用户再次确认。
+                        val refreshedPlan = withContext(Dispatchers.Default) {
+                            BackupManager.previewLocalMatchPlan(
+                                payload = payload,
+                                localCatalog = latestTracks,
+                                catalogReady = latestReady,
+                                hasPermission = latestPerm,
+                            )
+                        }
+                        pendingPreview = payload to refreshedPlan
+                        Hints.show(wb.backupCatalogChangedNotice)
                     } else {
-                        val message = if (outcome.rollbackFailed) wb.backupRollbackFailed else wb.backupRestoreFailed
-                        Hints.show(message, tone = HintTone.Error)
+                        pendingPreview = null
+                        if (outcome.ok) {
+                            Hints.show(wb.backupRestoreSuccess(outcome.playlistsCount, outcome.favoritesCount, outcome.editsCount))
+                        } else {
+                            val message = if (outcome.rollbackFailed) wb.backupRollbackFailed else wb.backupRestoreFailed
+                            Hints.show(message, tone = HintTone.Error)
+                        }
                     }
                 }
             },
@@ -393,10 +423,10 @@ private fun OverviewRow(text: String, palette: Palette) {
 private fun BackupRestorePreviewDialog(
     palette: Palette,
     payload: BackupPayload,
-    matchPreview: BackupMatchPreview,
+    matchPlan: BackupLocalMatchPlan,
     restoring: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (RestoreStrategy) -> Unit,
+    onConfirm: (RestoreStrategy, Boolean) -> Unit,
 ) {
     val metrics = rememberWindowMetrics()
     if (metrics.useCenteredSheetDialog) {
@@ -420,7 +450,7 @@ private fun BackupRestorePreviewDialog(
                     color = MaterialTheme.colorScheme.surfaceContainerLowest,
                     contentColor = palette.onBackground,
                 ) {
-                    RestorePreviewBody(palette, payload, matchPreview, restoring, onDismiss, onConfirm, isBottomSheet = false)
+                    RestorePreviewBody(palette, payload, matchPlan, restoring, onDismiss, onConfirm, isBottomSheet = false)
                 }
             }
         }
@@ -432,7 +462,7 @@ private fun BackupRestorePreviewDialog(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
             contentColor = palette.onBackground,
         ) {
-            RestorePreviewBody(palette, payload, matchPreview, restoring, onDismiss, onConfirm, isBottomSheet = true)
+            RestorePreviewBody(palette, payload, matchPlan, restoring, onDismiss, onConfirm, isBottomSheet = true)
         }
     }
 }
@@ -441,16 +471,18 @@ private fun BackupRestorePreviewDialog(
 private fun RestorePreviewBody(
     palette: Palette,
     payload: BackupPayload,
-    matchPreview: BackupMatchPreview,
+    matchPlan: BackupLocalMatchPlan,
     restoring: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (RestoreStrategy) -> Unit,
+    onConfirm: (RestoreStrategy, Boolean) -> Unit,
     isBottomSheet: Boolean,
 ) {
     val s = LocalStrings.current
     val wb = s.wbUi
     val ls = s.listeningStats
     var strategy by remember { mutableStateOf(RestoreStrategy.Merge) }
+    var restoreSettings by remember { mutableStateOf(false) }
+    val matchPreview = matchPlan.toPreview()
     val playlistTracks = payload.playlists.sumOf { it.tracks.size }
 
     Column(
@@ -501,6 +533,59 @@ private fun RestorePreviewBody(
                         style = AppTypography.bodySmall,
                         color = palette.accent,
                     )
+                    if (matchPreview.skippedCount > 0) {
+                        Text(
+                            wb.backupSkippedLocalSummary(matchPreview.skippedCount),
+                            style = AppTypography.bodySmall,
+                            color = palette.onBackgroundMuted,
+                        )
+                        val reasonLine = matchPreview.skippedByReason.entries.joinToString(" · ") { (reason, count) ->
+                            val label = when (reason) {
+                                BackupMatchSkipReason.CatalogNotReady -> wb.backupSkipCatalogNotReady
+                                BackupMatchSkipReason.NoPermission -> wb.backupSkipNoPermission
+                                BackupMatchSkipReason.AmbiguousTie -> wb.backupSkipAmbiguous
+                                BackupMatchSkipReason.DifferentRecording -> wb.backupSkipDifferentRecording
+                                BackupMatchSkipReason.MissingFingerprint,
+                                BackupMatchSkipReason.EmptyTitle -> wb.backupSkipMissingFingerprint
+                                BackupMatchSkipReason.NoCandidate -> wb.backupSkipNoCandidate
+                            }
+                            "$label ($count)"
+                        }
+                        if (reasonLine.isNotEmpty()) {
+                            Text(reasonLine, style = AppTypography.bodySmall, color = palette.onBackgroundMuted)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 设备设置独立勾选（默认关闭，保留本机离线、仅 Wi-Fi、主题与语言）。
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (restoreSettings) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(if (restoreSettings) 1.5.dp else 1.dp, if (restoreSettings) palette.accent else palette.divider),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 4.dp)
+                .heightIn(min = 48.dp)
+                .toggleable(
+                    value = restoreSettings,
+                    enabled = !restoring,
+                    role = Role.Checkbox,
+                    onValueChange = { restoreSettings = it },
+                ),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(wb.backupRestoreSettingsTitle, style = AppTypography.bodyMedium, color = palette.onBackground)
+                    Text(wb.backupRestoreSettingsDesc, style = AppTypography.bodySmall, color = palette.onBackgroundMuted)
+                }
+                if (restoreSettings) {
+                    LineIcon(Lucide.Check, palette, Modifier.size(18.dp), tint = palette.accent)
                 }
             }
         }
@@ -548,7 +633,7 @@ private fun RestorePreviewBody(
             ) { Text(s.cancel, color = palette.onBackgroundMuted) }
             Button(
                 enabled = !restoring,
-                onClick = { onConfirm(strategy) },
+                onClick = { onConfirm(strategy, restoreSettings) },
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(

@@ -1,10 +1,34 @@
-# 公开规格目录
+# 规格目录说明
 
-本目录存放青律（Qinly）对外公开的协议与行为规格文档：
+> 本目录同时保留项目启动期的逆向观察模板与当前青律（Qinly）独立开发的功能规格。现阶段功能契约以 [AGENTS.md](../../AGENTS.md)、[docs/ledger.md](../ledger.md) 及下列在用文档为准。
+
+## 当前在用规格
 
 | 文件 | 用途 | 状态 |
-| --- | --- | --- |
-| [qinly-source-v1.md](qinly-source-v1.md) | 青律 v1 自定义 JSON 音源协议与兼容脚本接入规范（配套 Schema 与示例） | 生效中 |
-| [qinly-source-v1.schema.json](qinly-source-v1.schema.json) | 青律 v1 JSON 音源配置校验 Schema | 生效中 |
-| [qinly-source-v1.example.json](qinly-source-v1.example.json) | 青律 v1 JSON 音源配置示例模板 | 生效中 |
+|---|---|---|
+| [qinly-source-v1.md](qinly-source-v1.md) | 青律 v1 自定义 JSON 音源协议与兼容解析脚本规范（配套 Schema 与示例） | 生效中 |
 | [favorite-feedback.md](favorite-feedback.md) | 收藏状态机、交互反馈与无障碍播报规格 | 生效中 |
+| [open-questions.md](open-questions.md) | 历史逆向与当前青律待核问题清单 | 维护中 |
+| [music-source.md](music-source.md) | 2026-11-15 早期单通道在线源接入原型方案 | 历史归档 |
+| [app/playback.md](app/playback.md) | 2026-11-13 v0.1 早期播放闭环起步规格 | 历史归档 |
+
+## 早期逆向规格模板（归档参考）
+
+以 [AGENTS.md](../../AGENTS.md) 的证据规则为准。以下模板用于记录观察证据与行为契约：
+
+| 文件 | 必填内容 |
+|---|---|
+| `screens.md` | ID、屏幕名、校准状态、单屏规格链接 |
+| `nav-graph.md` | 已确认的入口、目标、触发和条件、证据 |
+| `screen-<ID>.md` | 入口、出口、前置、元素、可见条件、动作、副作用、空/加载/错误、来源 |
+| `flow-<英文短名>.md` | 触发、步骤、状态迁移、失败与恢复、来源 |
+| `data-<领域>.md` | 逻辑实体、已证字段与关系、可见持久化语义、来源 |
+| `api-<领域>.md` | 可证用途、脱敏字段与错误语义、来源 |
+| `99-verify.md` | 逐场景环境、预期、结果、差异、未验证原因 |
+| `open-questions.md` | 未证结论、影响、验证方式、状态 |
+
+## 结论与来源
+
+每条正文结论引用可解析的来源编号。文末列来源定位、观察方法、置信度、日期，并在运行观察处记录环境和前置。直接证据标 `verified`，至少两项直接证据推出的结论标 `inferred` 并写出推理。只有文案或上游线索时登记未决问题。空、加载、错误分别标为已观察、未观察或不适用，未观察项链接相应问题。
+
+规格保留行为和语义。原始数据、反编译代码、目标资源、私有地址、账号和密钥留在交付范围之外。实现使用独立资源和授权数据。

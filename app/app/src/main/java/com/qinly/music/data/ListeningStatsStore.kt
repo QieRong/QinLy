@@ -1,6 +1,7 @@
 package com.qinly.music.data
 
 import android.content.Context
+import com.qinly.music.playback.LocalTrackMatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,7 +15,11 @@ internal data class ListeningRecord(
     val startedAtMs: Long,
     val listenedMs: Long,
 ) {
-    fun dedupeKey(): String = "$trackId|$startedAtMs|$listenedMs"
+    /** 同一可信曲目（ID + 规范化标题/艺人）与同一开始时间的会话唯一键，避免异曲 ID 碰撞误合并。 */
+    fun sessionKey(): String =
+        "$trackId|${LocalTrackMatcher.normalizeText(title)}|${LocalTrackMatcher.normalizeText(artist)}|$startedAtMs"
+
+    fun dedupeKey(): String = sessionKey()
 }
 
 /**
@@ -37,23 +42,18 @@ internal class ListeningStatsStore(
     @Volatile var generation: Int = 0
         private set
 
-    private var lastSession: Pair<String, Long>? = null
-
-    // 暂停先保存，续播后覆盖同一会话的累计时长。快切与清空串行，过期的写入不复活。
+    // 暂停先保存，续播或重启后仍按可信曲目+会话键取最大累计时长；快切与清空串行，过期写入不复活。
     internal fun saveSession(record: ListeningRecord, epoch: Int): Boolean = synchronized(ioLock) {
         if (epoch != generation) return true
         if (!isValidRecord(record)) return false
-        val key = record.trackId to record.startedAtMs
-        if (key != lastSession) {
-            return append(record).also { if (it) lastSession = key }
-        }
+        val sKey = record.sessionKey()
         return runCatching {
             val records = readAllLocked()
-            val index = records.indexOfLast { it.trackId == record.trackId && it.startedAtMs == record.startedAtMs }
+            val index = records.indexOfLast { it.sessionKey() == sKey }
             if (index < 0) return append(record)
             if (records[index].listenedMs >= record.listenedMs) return true
             val updated = records.toMutableList().apply { set(index, record) }
-            writeAllAtomicLocked(trimToByteBudget(updated, maxFileBytes))
+            writeAllAtomicLocked(trimToByteBudget(mergeBySession(updated), maxFileBytes))
             _revision.value += 1
             true
         }.getOrDefault(false)
@@ -96,20 +96,12 @@ internal class ListeningStatsStore(
         }
     }
 
-    /** 合并恢复：按 (trackId, startedAtMs, listenedMs) 去重并按时间排序写回。 */
+    /** 合并恢复：统一按可信曲目与会话取最大累计时长，避免同会话旧记录重复计次。 */
     fun mergeAll(incoming: List<ListeningRecord>): Boolean {
         val validIncoming = incoming.filter(::isValidRecord)
         synchronized(ioLock) {
             val existing = readAllLocked()
-            val seen = HashSet<String>(existing.size + validIncoming.size)
-            val merged = buildList(existing.size + validIncoming.size) {
-                for (item in existing) {
-                    if (seen.add(item.dedupeKey())) add(item)
-                }
-                for (item in validIncoming) {
-                    if (seen.add(item.dedupeKey())) add(item)
-                }
-            }.sortedBy(ListeningRecord::startedAtMs)
+            val merged = mergeBySession(existing + validIncoming)
             val ok = runCatching {
                 writeAllAtomicLocked(trimToByteBudget(merged, maxFileBytes))
                 true
@@ -136,11 +128,10 @@ internal class ListeningStatsStore(
     fun restore(records: List<ListeningRecord>, overwrite: Boolean, expectedRevision: Int): Boolean =
         synchronized(ioLock) {
             if (overwrite && _revision.value != expectedRevision) return false
-            val data = if (overwrite) records else (readAllLocked() + records).distinctBy { it.dedupeKey() }
-            if (data.any { !isValidRecord(it) } ||
-                data.sumOf { encodeLine(it).toByteArray().size + 1L } > maxFileBytes
-            ) return false
-            writeAllAtomicLocked(data.sortedBy { it.startedAtMs })
+            if (records.any { !isValidRecord(it) }) return false
+            val data = if (overwrite) mergeBySession(records) else mergeBySession(readAllLocked() + records)
+            if (data.sumOf { encodeLine(it).toByteArray().size + 1L } > maxFileBytes) return false
+            writeAllAtomicLocked(data)
             if (overwrite) generation++
             _revision.value += 1
             true
@@ -243,6 +234,21 @@ internal class ListeningStatsStore(
             val started = (arr[3] as? Number)?.toLong() ?: return null
             val duration = (arr[4] as? Number)?.toLong() ?: return null
             return ListeningRecord(id, title, artist, started, duration).takeIf(::isValidRecord)
+        }
+
+        /** 统一会话去重：按可信曲目（ID + 规范化标题/艺人）与开始时间合并，仅保留最大累计时长。 */
+        internal fun mergeBySession(records: List<ListeningRecord>): List<ListeningRecord> {
+            if (records.isEmpty()) return emptyList()
+            val bySession = LinkedHashMap<String, ListeningRecord>(records.size)
+            for (rec in records) {
+                if (!isValidRecord(rec)) continue
+                val key = rec.sessionKey()
+                val prev = bySession[key]
+                if (prev == null || rec.listenedMs > prev.listenedMs) {
+                    bySession[key] = rec
+                }
+            }
+            return bySession.values.sortedBy(ListeningRecord::startedAtMs)
         }
 
         internal fun trimToByteBudget(records: List<ListeningRecord>, budgetBytes: Long): List<ListeningRecord> {

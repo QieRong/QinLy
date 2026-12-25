@@ -53,7 +53,7 @@ internal data class TrackFingerprint(
 
 internal data class BackupPayload(
     val schemaVersion: Int = BackupManager.CURRENT_SCHEMA_VERSION,
-    val appVersion: String = "0.7.0.1",
+    val appVersion: String = "0.7.0.3",
     val exportedAtMs: Long = System.currentTimeMillis(),
     val playlists: List<UserPlaylist> = emptyList(),
     val favoriteIds: Set<String> = emptySet(),
@@ -75,6 +75,8 @@ internal sealed interface BackupParseResult {
 internal data class BackupMatchPreview(
     val matchedLocalTracks: Int,
     val totalLocalTracks: Int,
+    val skippedCount: Int = (totalLocalTracks - matchedLocalTracks).coerceAtLeast(0),
+    val skippedByReason: Map<BackupMatchSkipReason, Int> = emptyMap(),
 )
 
 internal data class BackupRestoreOutcome(
@@ -83,6 +85,7 @@ internal data class BackupRestoreOutcome(
     val favoritesCount: Int = 0,
     val editsCount: Int = 0,
     val rollbackFailed: Boolean = false,
+    val catalogChanged: Boolean = false,
 )
 
 /**
@@ -90,7 +93,7 @@ internal data class BackupRestoreOutcome(
  * 隐私边界：绝不包含音频原件二进制、外部音源脚本、凭据与下载临时路径。
  */
 internal object BackupManager {
-    const val CURRENT_SCHEMA_VERSION = 1
+    const val CURRENT_SCHEMA_VERSION = 2
     private const val APP_NAME = "Qinly"
 
     private val restoreMutex = Mutex()
@@ -129,8 +132,10 @@ internal object BackupManager {
         val root = BackupJson.parseObject(rawJson) ?: return BackupParseResult.InvalidFormat
         val app = root["app"] as? String ?: return BackupParseResult.InvalidFormat
         if (app != APP_NAME) return BackupParseResult.InvalidFormat
-        val version = (root["schemaVersion"] as? Number)?.toInt() ?: return BackupParseResult.InvalidFormat
-        if (version <= 0) return BackupParseResult.InvalidFormat
+        val rawVersion = root["schemaVersion"] as? Number ?: return BackupParseResult.InvalidFormat
+        val versionDouble = rawVersion.toDouble()
+        val version = rawVersion.toInt()
+        if (versionDouble != version.toDouble() || version <= 0) return BackupParseResult.InvalidFormat
         if (version > CURRENT_SCHEMA_VERSION) return BackupParseResult.UnsupportedVersion(version)
 
         @Suppress("UNCHECKED_CAST")
@@ -145,26 +150,27 @@ internal object BackupManager {
             return BackupParseResult.ChecksumMismatch
         }
 
-        val appVersion = (root["appVersion"] as? String)?.ifBlank { "0.7.0.1" } ?: "0.7.0.1"
+        val appVersion = (root["appVersion"] as? String)?.ifBlank { "0.7.0.3" } ?: "0.7.0.3"
         val exportedAt = (root["exportedAt"] as? Number)?.toLong() ?: 0L
         val payload = decodeBody(version, appVersion, exportedAt, bodyMap) ?: return BackupParseResult.InvalidFormat
         return BackupParseResult.Valid(payload)
     }
 
-    /** 跨设备本地曲目指纹匹配预览：计算备份里的本地曲目在本机曲库能重绑的数量。 */
-    fun previewLocalMatch(payload: BackupPayload, localCatalog: List<Track>): BackupMatchPreview {
-        val localRefs = buildMap {
-            payload.playlists.forEach { pl ->
-                pl.tracks.filter { it.source == TrackSource.Local }.forEach { t ->
-                    put(t.id, TrackFingerprint(t.id, t.title, t.artist, t.album, t.durationMs))
-                }
-            }
-            payload.favoriteLocalFingerprints.forEach { fp -> put(fp.originalId, fp) }
-        }
-        if (localRefs.isEmpty()) return BackupMatchPreview(0, 0)
-        val matched = localRefs.values.count { findMatchingLocalTrack(it, localCatalog) != null }
-        return BackupMatchPreview(matchedLocalTracks = matched, totalLocalTracks = localRefs.size)
-    }
+    /** 构造预览与提交共用的跨设备本地曲目匹配表（绑定曲库快照指纹）。 */
+    fun previewLocalMatchPlan(
+        payload: BackupPayload,
+        localCatalog: List<Track>,
+        catalogReady: Boolean = true,
+        hasPermission: Boolean = true,
+    ): BackupLocalMatchPlan = BackupLocalMatcher.buildPlan(payload, localCatalog, catalogReady, hasPermission)
+
+    /** 跨设备本地曲目指纹匹配预览：计算备份里的本地曲目在本机曲库能重绑的数量与跳过明细。 */
+    fun previewLocalMatch(
+        payload: BackupPayload,
+        localCatalog: List<Track>,
+        catalogReady: Boolean = true,
+        hasPermission: Boolean = true,
+    ): BackupMatchPreview = previewLocalMatchPlan(payload, localCatalog, catalogReady, hasPermission).toPreview()
 
     /**
      * 流式限额读取 UTF-8 备份文本：累计超过 [maxBytes] 立即终止返回 null，
@@ -185,71 +191,42 @@ internal object BackupManager {
         return out.toString(Charsets.UTF_8.name())
     }
 
-    /** 跨设备重绑歌单与收藏中的本地曲目（同 ID 命中也须核验指纹，防止跨机 ID 碰撞误绑无关曲目）。 */
-    fun rebindToLocalCatalog(payload: BackupPayload, localCatalog: List<Track>): BackupPayload {
-        if (localCatalog.isEmpty()) return payload
-        val localById = localCatalog.associateBy(Track::id)
-        val remappedPlaylists = payload.playlists.map { pl ->
-            pl.copy(
-                tracks = pl.tracks.map { t ->
-                    if (t.source != TrackSource.Local) t
-                    else {
-                        val fp = TrackFingerprint(t.id, t.title, t.artist, t.album, t.durationMs)
-                        val sameId = localById[t.id]?.takeIf { matchesFingerprint(it, fp) }
-                        sameId ?: findMatchingLocalTrack(fp, localCatalog) ?: t
-                    }
-                }.distinctBy(Track::id),
-            )
-        }
-        val fpById = payload.favoriteLocalFingerprints.associateBy(TrackFingerprint::originalId)
-        val remappedFavIds = payload.favoriteIds.mapTo(linkedSetOf()) { id ->
-            val fp = fpById[id]
-            if (fp != null) {
-                val sameId = localById[id]?.takeIf { matchesFingerprint(it, fp) }
-                sameId?.id ?: findMatchingLocalTrack(fp, localCatalog)?.id ?: id
-            } else id
-        }
-        return payload.copy(playlists = remappedPlaylists, favoriteIds = remappedFavIds)
-    }
+    /** 跨设备重绑歌单、收藏与歌曲编辑（与预览共用同一匹配表，严禁错绑占旧键的本机其他曲目）。 */
+    fun rebindToLocalCatalog(
+        payload: BackupPayload,
+        localCatalog: List<Track>,
+        plan: BackupLocalMatchPlan = previewLocalMatchPlan(payload, localCatalog),
+    ): BackupPayload = BackupLocalMatcher.rebind(payload, plan)
 
-    internal fun matchesFingerprint(candidate: Track, fp: TrackFingerprint): Boolean {
-        val targetTitle = norm(fp.title)
-        if (targetTitle.isEmpty()) return true
-        if (norm(candidate.title) != targetTitle) return false
-        val targetArtist = norm(fp.artist)
-        val candArtist = norm(candidate.artist)
-        val artistMatch = targetArtist.isEmpty() || candArtist.isEmpty() ||
-            candArtist == targetArtist || candArtist.contains(targetArtist) || targetArtist.contains(candArtist)
-        if (!artistMatch) return false
-        if (fp.durationMs > 0L && candidate.durationMs > 0L && abs(fp.durationMs - candidate.durationMs) > 3_000L) {
-            return false
+    /** 为缺少原曲指纹的本地编辑补齐曲库原始信息；找不到原曲则保留 null，绝不拿改过显示名捏造指纹。 */
+    internal fun enrichEditsWithOriginalFingerprints(
+        edits: List<StoredSongEdit>,
+        localCatalog: List<Track>,
+    ): List<StoredSongEdit> {
+        if (edits.isEmpty() || localCatalog.isEmpty()) return edits
+        val byKey = LinkedHashMap<String, Track>(localCatalog.size * 2)
+        for (t in localCatalog) {
+            if (t.source != TrackSource.Local || t.title.isBlank()) continue
+            byKey[SongEdits.keyFor(t)] = t
+            byKey.putIfAbsent(t.id, t)
         }
-        return true
-    }
-
-    internal fun findMatchingLocalTrack(fp: TrackFingerprint, catalog: List<Track>): Track? {
-        val targetTitle = norm(fp.title)
-        if (targetTitle.isEmpty()) return null
-        val targetArtist = norm(fp.artist)
-        val targetAlbum = norm(fp.album)
-        var best: Track? = null
-        var bestScore = Int.MIN_VALUE
-        for (cand in catalog) {
-            if (!matchesFingerprint(cand, fp)) continue
-            val candArtist = norm(cand.artist)
-            var score = 100
-            if (targetArtist.isNotEmpty() && candArtist == targetArtist) score += 30
-            if (targetAlbum.isNotEmpty() && norm(cand.album) == targetAlbum) score += 20
-            if (fp.durationMs > 0L && cand.durationMs > 0L) {
-                val diff = abs(fp.durationMs - cand.durationMs)
-                if (diff <= 1_000L) score += 15
-            }
-            if (score > bestScore) {
-                bestScore = score
-                best = cand
+        return edits.map { e ->
+            if (e.originalFingerprint != null) e
+            else {
+                val orig = byKey[e.key]
+                if (orig != null) {
+                    e.copy(
+                        originalFingerprint = TrackFingerprint(
+                            originalId = orig.id,
+                            title = orig.title,
+                            artist = orig.artist,
+                            album = orig.album,
+                            durationMs = orig.durationMs,
+                        ),
+                    )
+                } else e
             }
         }
-        return best
     }
 
     /** 过滤备份导出中的本机封面 URI；仅内部回滚快照可保留完整本机 URI，防止回滚丢失原封面。 */
@@ -272,11 +249,12 @@ internal object BackupManager {
         val favLocalFps = favIds.mapNotNull { id ->
             localById[id]?.let { TrackFingerprint(it.id, it.title, it.artist, it.album, it.durationMs) }
         }
-        val edits = sanitizeEditsForSnapshot(SongEdits.exportAll(context), includeLocalArtworkUris)
+        val rawEdits = sanitizeEditsForSnapshot(SongEdits.exportAll(context), includeLocalArtworkUris)
+        val edits = enrichEditsWithOriginalFingerprints(rawEdits, localCatalog)
         val listening = context.qinlyContainer().listeningStatsStore.snapshot()
         val appVer = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "0.7.0.1" }
+        }.getOrNull().orEmpty().ifBlank { "0.7.0.3" }
 
         BackupPayload(
             schemaVersion = CURRENT_SCHEMA_VERSION,
@@ -309,7 +287,10 @@ internal object BackupManager {
     }
 
     /**
-     * 恢复前保存独立快照。写入失败时逐项回滚，有任一项未恢复则明确反馈。
+     * 恢复前保存独立快照。
+     * - 默认不覆盖本机设备设置（离线、仅 Wi-Fi、主题、语言），仅在 [restoreSettings] 为 true 时恢复；
+     * - 若提交前曲库快照发生变化则拒绝写入并返 `catalogChanged = true`，要求界面重算并重新确认；
+     * - 写入失败时逐项回滚，有任一项未恢复则明确反馈。
      */
     suspend fun restore(
         context: Context,
@@ -318,9 +299,20 @@ internal object BackupManager {
         strategy: RestoreStrategy,
         onApplyTheme: (ThemeMode) -> Unit,
         onApplyLang: (String) -> Unit,
+        restoreSettings: Boolean = false,
+        matchPlan: BackupLocalMatchPlan? = null,
+        catalogReady: Boolean = true,
+        hasPermission: Boolean = true,
     ): BackupRestoreOutcome = withContext(Dispatchers.IO) {
         // 多次确认串行化，恢复中途退后台也必须完成提交或回滚。
         restoreMutex.withLock {
+            val currentCatalogFp = BackupLocalMatcher.catalogFingerprint(localCatalog)
+            if (matchPlan != null && (matchPlan.catalogFingerprint != currentCatalogFp ||
+                    matchPlan.catalogReady != catalogReady || matchPlan.hasPermission != hasPermission)
+            ) {
+                return@withLock BackupRestoreOutcome(ok = false, catalogChanged = true)
+            }
+            val effectivePlan = matchPlan ?: previewLocalMatchPlan(rawPayload, localCatalog, catalogReady, hasPermission)
             val store = context.qinlyContainer().listeningStatsStore
             val revision = store.revision.value
             val snapshot = try {
@@ -328,23 +320,30 @@ internal object BackupManager {
             } catch (_: Exception) {
                 return@withLock BackupRestoreOutcome(false)
             }
-            val data = rebindToLocalCatalog(rawPayload, localCatalog)
+            val data = rebindToLocalCatalog(rawPayload, localCatalog, effectivePlan)
             val overwrite = strategy == RestoreStrategy.Overwrite
             withContext(NonCancellable) {
+                val rollbacks = buildList<suspend () -> Unit> {
+                    add { check(UserPlaylists.restoreAll(context, snapshot.playlists, overwrite = true)) }
+                    add { check(AppPrefs.restoreFavorites(context, snapshot.favoriteIds, snapshot.favoriteOnlineTracks, true)) }
+                    add { SongEdits.restoreAll(context, snapshot.songEdits, overwrite = true) }
+                    if (restoreSettings) {
+                        add { applySettings(context, snapshot.settings, onApplyTheme, onApplyLang) }
+                    }
+                }
                 restoreTransaction(
                     apply = {
                         check(UserPlaylists.restoreAll(context, data.playlists, overwrite))
                         check(AppPrefs.restoreFavorites(context, data.favoriteIds, data.favoriteOnlineTracks, overwrite))
                         SongEdits.restoreAll(context, data.songEdits, overwrite)
-                        applySettings(context, data.settings, onApplyTheme, onApplyLang)
+                        if (restoreSettings) {
+                            applySettings(context, data.settings, onApplyTheme, onApplyLang)
+                        }
                         // 统计是最后一次原子写入。失败时文件保持不变，避免回滚覆盖期间新增的记录。
                         check(restoreListening(store, data, overwrite, revision))
                         BackupRestoreOutcome(true, data.playlists.size, data.favoriteIds.size, data.songEdits.size)
                     },
-                    { check(UserPlaylists.restoreAll(context, snapshot.playlists, overwrite = true)) },
-                    { check(AppPrefs.restoreFavorites(context, snapshot.favoriteIds, snapshot.favoriteOnlineTracks, true)) },
-                    { SongEdits.restoreAll(context, snapshot.songEdits, overwrite = true) },
-                    { applySettings(context, snapshot.settings, onApplyTheme, onApplyLang) },
+                    rollback = rollbacks.toTypedArray(),
                 )
             }
         }
@@ -422,14 +421,27 @@ internal object BackupManager {
             },
         ),
         "songEdits" to p.songEdits.map { e ->
-            linkedMapOf(
+            linkedMapOf<String, Any?>(
                 "key" to e.key,
                 "title" to e.title,
                 "artist" to e.artist,
                 "album" to e.album,
                 "lyrics" to e.lyrics,
                 "lyricOffsetMs" to e.lyricOffsetMs,
-            )
+            ).apply {
+                e.originalFingerprint?.let { fp ->
+                    put(
+                        "originalFingerprint",
+                        linkedMapOf(
+                            "originalId" to fp.originalId,
+                            "title" to fp.title,
+                            "artist" to fp.artist,
+                            "album" to fp.album,
+                            "durationMs" to fp.durationMs,
+                        ),
+                    )
+                }
+            }
         },
         "settings" to linkedMapOf(
             "themeMode" to p.settings.themeMode,
@@ -506,6 +518,18 @@ internal object BackupManager {
         val edits = (body["songEdits"] as? List<*>).orEmpty().mapNotNull { item ->
             val m = item as? Map<String, Any?> ?: return@mapNotNull null
             val key = (m["key"] as? String)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val fpMap = m["originalFingerprint"] as? Map<String, Any?>
+            val origFp = fpMap?.let { fm ->
+                val oid = (fm["originalId"] as? String)?.takeIf(String::isNotBlank) ?: return@let null
+                val otitle = (fm["title"] as? String)?.takeIf(String::isNotBlank) ?: return@let null
+                TrackFingerprint(
+                    originalId = oid,
+                    title = otitle,
+                    artist = (fm["artist"] as? String).orEmpty(),
+                    album = (fm["album"] as? String).orEmpty(),
+                    durationMs = (fm["durationMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                )
+            }
             StoredSongEdit(
                 key = key,
                 title = (m["title"] as? String)?.takeIf(String::isNotBlank),
@@ -514,6 +538,7 @@ internal object BackupManager {
                 lyrics = (m["lyrics"] as? String)?.takeIf(String::isNotBlank),
                 artworkUri = null,
                 lyricOffsetMs = LyricScrollPolicy.clampOffset((m["lyricOffsetMs"] as? Number)?.toLong() ?: 0L),
+                originalFingerprint = origFp,
             )
         }
         val sMap = body["settings"] as? Map<String, Any?> ?: emptyMap()

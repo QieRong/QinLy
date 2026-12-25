@@ -44,7 +44,7 @@ internal data class MusicSourceConfig(
     val displayHost: String
         get() = origin.removePrefix("https://").removePrefix("http://").trimEnd('/')
 
-    /** 对应兼容脚本通道代号，非内置标准通道返回 null。 */
+    /** 对应兼容平台槽位代号（kw/wy/tx/kg/mg/orig），非内置标准槽位返回 null。 */
     val platformCode: String?
         get() = when (id) {
             MusicSourceSelection.KUWO.id -> "kw"
@@ -63,6 +63,8 @@ internal data class MusicSourceConfig(
         "builtin:fivesing" -> "D"
         "builtin:qq" -> "E"
         "builtin:migu" -> "F"
+        "open:g" -> "G"
+        "open:h" -> "H"
         else -> MessageDigest.getInstance("SHA-256").digest(id.toByteArray())
             .take(3).joinToString("") { "%02X".format(it) }
     }
@@ -94,30 +96,32 @@ internal data class MusicSourceConfig(
         private val idPattern = Regex("[a-z0-9][a-z0-9_-]{0,39}")
         private val pathPattern = Regex("/[A-Za-z0-9._~/-]{1,160}")
 
-        fun parse(text: String): MusicSourceConfig? {
-            val json = try {
-                JSONObject(text.removePrefix("\uFEFF"))
-            } catch (_: JSONException) {
-                return null
-            }
-            if (json.optInt("version") != 1) return null
-            val id = json.optString("id").takeIf(idPattern::matches) ?: return null
-            if (!json.isNull("name") && json.opt("name") !is String) return null
-            val name = if (json.isNull("name")) "" else json.optString("name").trim()
+        fun parse(text: String, allowLocalMetadata: Boolean = false): MusicSourceConfig? {
+            val map = BackupJson.parseObject(text.removePrefix("\uFEFF")) ?: return null
+            val rawVersion = map["version"] as? Number ?: return null
+            if (rawVersion.toDouble() != 1.0) return null
+            val id = (map["id"] as? String)?.takeIf(idPattern::matches) ?: return null
+            val rawName = map["name"]
+            if (rawName != null && rawName !is String) return null
+            val name = rawName?.trim().orEmpty()
             if (name.length > 48 || name.any(Char::isISOControl)) return null
-            val uri = httpsUri(json.optString("baseUrl").trim()) ?: return null
+            val rawBase = (map["baseUrl"] as? String)?.trim() ?: return null
+            val uri = httpsUri(rawBase) ?: return null
             if (uri.rawQuery != null || uri.rawPath !in listOf("", "/")) return null
             val origin = "https://${uri.host.lowercase()}" + if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
-            val search = path(json, "searchPath") ?: return null
-            val play = path(json, "playPath") ?: return null
-            val download = if (json.isNull("downloadPath")) null else path(json, "downloadPath") ?: return null
-            val recording = if (json.isNull("recordingPath")) null else path(json, "recordingPath") ?: return null
-            val sourceUrl = json.optString("sourceUrl").trim().takeIf { httpOrHttpsUri(it) != null }
+            val search = path(map, "searchPath") ?: return null
+            val play = path(map, "playPath") ?: return null
+            val download = if (map["downloadPath"] == null) null else path(map, "downloadPath") ?: return null
+            val recording = if (map["recordingPath"] == null) null else path(map, "recordingPath") ?: return null
+            // 仅本地持久化恢复时允许读取已保存的 sourceUrl 元数据；外部配置文件内携带的 sourceUrl 一律忽略。
+            val sourceUrl = if (allowLocalMetadata) {
+                (map["sourceUrl"] as? String)?.trim()?.takeIf { httpOrHttpsUri(it) != null }
+            } else null
             return MusicSourceConfig(id, name, origin, search, play, download, recording, sourceUrl)
         }
 
-        private fun path(json: JSONObject, key: String): String? = json.optString(key).takeIf { value ->
-            pathPattern.matches(value) && !value.startsWith("//") &&
+        private fun path(map: Map<String, Any?>, key: String): String? = (map[key] as? String)?.takeIf { value ->
+            pathPattern.matches(value) && !value.contains("//") &&
                 value.split('/').none { it == "." || it == ".." }
         }
 
@@ -151,7 +155,13 @@ internal object MusicSourcePrefs {
     private const val MAX_FILE_BYTES = 32 * 1024
     private const val MAX_REDIRECTS = 5
     private val state = MutableStateFlow(MusicSourceSelection())
+    private val _legacyQuotaNotice = MutableStateFlow<QuotaReconcileResult?>(null)
+    val legacyQuotaNotice: StateFlow<QuotaReconcileResult?> = _legacyQuotaNotice.asStateFlow()
     private var loaded = false
+
+    fun dismissLegacyQuotaNotice() {
+        _legacyQuotaNotice.value = null
+    }
 
     data class RefreshResult(val total: Int, val updated: Int, val failed: Int)
 
@@ -164,6 +174,7 @@ internal object MusicSourcePrefs {
         data object Conflict : ImportResult
         data object Full : ImportResult
         data class LxImported(val entry: LxSourceEntry, val updated: Boolean, val initialized: Boolean) : ImportResult
+        data class CollectionImported(val summary: CollectionImportSummary) : ImportResult
         data class Script(val info: LxScriptInfo) : ImportResult
     }
 
@@ -176,8 +187,9 @@ internal object MusicSourcePrefs {
             val deletedBuiltins = parseStringSet(prefs.getString(DELETED_BUILTINS, "[]"))
             val disabledUnlocked = parseStringSet(prefs.getString(DISABLED_UNLOCKED, "[]"))
             val (lxList, activeLx) = LxSourceStore.loadEntries(context)
+            val mfList = MusicFreeStore.loadEntries(context)
             val selectedId = prefs.getString(SELECTED, null)
-            state.value = MusicSourceSelection(
+            val rawSelection = MusicSourceSelection(
                 configs = configs,
                 selectedId = selectedId,
                 enabledBuiltins = (enabledBuiltins + listOfNotNull(activeLx)) - deletedBuiltins,
@@ -185,16 +197,24 @@ internal object MusicSourcePrefs {
                 disabledUnlockedBuiltins = disabledUnlocked,
                 lxSources = lxList,
                 activeLxSourceId = activeLx,
+                mfPlugins = mfList,
             )
+            val reconciled = rawSelection.reconcileLegacyEnabledQuota()
+            if (reconciled.disabledExcessKeys.isNotEmpty()) {
+                _legacyQuotaNotice.value = reconciled
+                save(context, reconciled.selection)
+            } else {
+                state.value = rawSelection
+            }
             loaded = true
         }
         return state.asStateFlow()
     }
 
-    /** 从本机文件导入：自动识别洛雪 JS（真正导入并初始化生效）或青律 v1 JSON。 */
+    /** 从本机文件导入：自动识别青律 v1 JSON、MusicFree 合集 JSON、洛雪 JS 或 MusicFree 单体 JS。 */
     suspend fun importFile(context: Context, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         val bytes = try {
-            context.contentResolver.openInputStream(uri)?.use { readBytes(it, LxSourceStore.MAX_SCRIPT_BYTES) }
+            context.contentResolver.openInputStream(uri)?.use { readBytes(it, MusicFreeStore.MAX_PLUGIN_BYTES) }
         } catch (_: IOException) {
             null
         } catch (_: SecurityException) {
@@ -204,42 +224,72 @@ internal object MusicSourcePrefs {
         val raw = String(bytes, Charsets.UTF_8)
         val trimmed = raw.removePrefix("\uFEFF").trimStart()
         if (trimmed.startsWith("{")) {
-            if (bytes.size > MAX_FILE_BYTES) return@withContext ImportResult.Invalid
-            val config = MusicSourceConfig.parse(raw) ?: return@withContext ImportResult.Invalid
-            ensureActive()
-            return@withContext install(context, config)
+            if (bytes.size <= MAX_FILE_BYTES) {
+                MusicSourceConfig.parse(raw)?.let { config ->
+                    ensureActive()
+                    return@withContext install(context, config)
+                }
+            }
+            if (bytes.size <= MusicFreeStore.MAX_COLLECTION_BYTES && MusicFreeStore.parseCollectionJson(raw) != null) {
+                return@withContext MusicFreeSourceOps.importCollectionJson(context, raw, collectionUrl = null)
+            }
+            return@withContext ImportResult.Invalid
         }
-        if (LxSourceStore.looksLikeLxScript(raw)) {
+        if (bytes.size <= LxSourceStore.MAX_SCRIPT_BYTES && LxSourceStore.looksLikeLxScript(raw)) {
             return@withContext installLxScript(context, raw, sourceUrl = null)
+        }
+        if (MusicFreeStore.looksLikeMusicFreeScript(raw)) {
+            return@withContext MusicFreeSourceOps.importSingleScript(context, raw, sourceUrl = null)
         }
         ImportResult.Invalid
     }
 
-    /** 从链接导入：支持 HTTP/HTTPS 与重定向，自动识别洛雪 JS 音源或青律 v1 JSON。 */
+    /** 从链接导入：v1 JSON 全链路 HTTPS；兼容 MusicFree 合集 JSON、单体插件 JS 与洛雪 JS。 */
     suspend fun importLink(context: Context, link: String): ImportResult = withContext(Dispatchers.IO) {
-        val initialUri = MusicSourceConfig.httpOrHttpsUri(link.trim()) ?: return@withContext ImportResult.InvalidLink
-        val rawBytes = downloadWithRedirects(initialUri.toASCIIString(), LxSourceStore.MAX_SCRIPT_BYTES)
-            ?: return@withContext ImportResult.LinkUnavailable
+        val encodedLink = MusicFreeStore.encodeRemoteUrl(link.trim())
+        val initialUri = MusicSourceConfig.httpOrHttpsUri(encodedLink) ?: return@withContext ImportResult.InvalidLink
+        val fetched = fetchRemoteBytesWithRedirects(
+            initialUrl = initialUri.toASCIIString(),
+            limit = MusicFreeStore.MAX_PLUGIN_BYTES,
+            requireHttps = false,
+        ) ?: return@withContext ImportResult.LinkUnavailable
         ensureActive()
+        val rawBytes = fetched.bytes
         val raw = String(rawBytes, Charsets.UTF_8)
         val trimmed = raw.removePrefix("\uFEFF").trimStart()
         if (trimmed.startsWith("{")) {
+            // 优先识别 MusicFree 合集订阅 JSON（不占 10 名额，导入插件默认关闭）。
+            if (rawBytes.size <= MusicFreeStore.MAX_COLLECTION_BYTES && MusicFreeStore.parseCollectionJson(raw) != null) {
+                return@withContext MusicFreeSourceOps.importCollectionJson(context, raw, collectionUrl = fetched.finalUrl)
+            }
+            // 评审 08：v1 JSON 首次链接、每跳重定向与最终落点必须全链路 HTTPS，拒绝明文与降级跳转。
+            if (fetched.usedHttpOrDowngrade) return@withContext ImportResult.InvalidLink
             if (rawBytes.size > MAX_FILE_BYTES) return@withContext ImportResult.Invalid
-            val config = MusicSourceConfig.parse(raw)?.copy(sourceUrl = link.trim()) ?: return@withContext ImportResult.Invalid
+            val confirmedUrl = fetched.finalUrl.takeIf { MusicSourceConfig.httpsUri(it) != null }
+                ?: return@withContext ImportResult.InvalidLink
+            val config = MusicSourceConfig.parse(raw)?.copy(sourceUrl = confirmedUrl)
+                ?: return@withContext ImportResult.Invalid
             ensureActive()
             return@withContext install(context, config)
         }
-        if (LxSourceStore.looksLikeLxScript(raw)) {
-            return@withContext installLxScript(context, raw, sourceUrl = link.trim())
+        if (rawBytes.size <= LxSourceStore.MAX_SCRIPT_BYTES && LxSourceStore.looksLikeLxScript(raw)) {
+            return@withContext installLxScript(context, raw, sourceUrl = encodedLink)
+        }
+        if (MusicFreeStore.looksLikeMusicFreeScript(raw)) {
+            return@withContext MusicFreeSourceOps.importSingleScript(context, raw, sourceUrl = fetched.finalUrl)
         }
         ImportResult.Invalid
     }
 
+    /** 导入/更新洛雪 JS 脚本：导入不限条数，新项默认关闭且不初始化执行；更新保留原有开关状态。 */
     private suspend fun installLxScript(context: Context, rawScript: String, sourceUrl: String?): ImportResult {
         val header = LxSourceStore.parseHeader(rawScript)
         val unnamed = header.name == "LX Source"
         val id = LxSourceStore.stableId(sourceUrl, if (unnamed && sourceUrl == null) rawScript else header.name)
-        if (!observe(context).value.acceptsScript(id)) return ImportResult.Full
+        val existingBefore = observe(context).value
+        val previousBefore = existingBefore.lxSources.find { it.id == id }
+        val wasEnabledBefore = previousBefore != null &&
+            (existingBefore.activeLxSourceId == id || id in existingBefore.enabledBuiltins)
         val tempEntry = LxSourceEntry(
             id = id,
             name = header.name,
@@ -251,26 +301,22 @@ internal object MusicSourcePrefs {
             platforms = LxSourceStore.inferFallbackPlatforms(rawScript),
             updatedAt = System.currentTimeMillis(),
         )
-        val report = LxJsEngine.ensureLoaded(context, tempEntry, rawScript)
-        // 初始化成功时严格以脚本实际声明的平台为准，避免用静态正则误添后端已下线的通道。
-        val finalPlatforms = when {
-            report.ok -> report.platforms
-            else -> tempEntry.platforms
-        }
+        // 未启用新项不初始化运行；仅更新已启用项时热重载刷新能力。
+        val report = if (wasEnabledBefore) LxJsEngine.ensureLoaded(context, tempEntry, rawScript, forceReload = true) else null
         val finalEntry = tempEntry.copy(
-            platforms = finalPlatforms,
-            qualities = report.qualities,
-            actions = if (report.actions.isNotEmpty()) report.actions else listOf("musicUrl"),
+            platforms = if (report?.ok == true) report.platforms else tempEntry.platforms,
+            qualities = report?.qualities ?: emptyMap(),
+            actions = if (!report?.actions.isNullOrEmpty()) report!!.actions else listOf("musicUrl"),
         )
-        // 并发导入在同一把锁内复核名额，满额不写残留文件。
         return synchronized(this) {
             val current = observe(context).value
-            if (!current.acceptsScript(id)) return ImportResult.Full
             val previous = current.lxSources.find { it.id == id }
             val named = if (unnamed) finalEntry.copy(name = previous?.name ?: current.nextSourceName()) else finalEntry
             if (!LxSourceStore.writeScript(context, id, rawScript)) return ImportResult.Invalid
-            save(context, current.withResolver(named, activate = true))
-            ImportResult.LxImported(named, updated = previous != null, initialized = report.ok)
+            val keepActive = previous != null && current.activeLxSourceId == id
+            val nextSelection = current.withResolver(named, activate = keepActive)
+            save(context, nextSelection)
+            ImportResult.LxImported(named, updated = previous != null, initialized = report?.ok ?: false)
         }
     }
 
@@ -284,9 +330,12 @@ internal object MusicSourcePrefs {
         val id = preset.id
         val before = synchronized(this@MusicSourcePrefs) {
             val current = observe(context).value
-            // 快速连点或跨页切换只受理一次；移除后迟到结果不可把入口加回。
+            // 快速连点或跨页切换只受理一次；移除后迟到结果不可把入口加回；拟启用前原子校验 10 名额。
             if (current.loadingResolverId != null || id in current.deletedBuiltins) {
                 return@withContext ResolverResult.Busy
+            }
+            if (activate && !current.canEnableSource(id)) {
+                return@withContext ResolverResult.QuotaFull
             }
             state.value = current.copy(loadingResolverId = id)
             current
@@ -318,9 +367,12 @@ internal object MusicSourcePrefs {
                 if (cur.loadingResolverId != id || id in cur.deletedBuiltins || cur.activeLxSourceId != before.activeLxSourceId ||
                     cur.lxSources != before.lxSources
                 ) return@withContext ResolverResult.Busy
+                if (activate && !cur.canEnableSource(id)) return@withContext ResolverResult.QuotaFull
                 if (AppPrefs.offlineOnly(context)) return@withContext ResolverResult.Offline
                 if (cached == null && !LxSourceStore.writeScript(context, id, raw)) return@withContext ResolverResult.Unavailable
-                save(context, cur.withResolver(ready, activate))
+                val next = cur.withResolver(ready, activate)
+                val updated = if (activate) next.copy(enabledBuiltins = next.enabledBuiltins + id) else next
+                save(context, updated)
             }
             ResolverResult.Ready
         } catch (cancelled: CancellationException) {
@@ -346,7 +398,8 @@ internal object MusicSourcePrefs {
         QinlyHttp.sourceBreaker.reset()
 
         val lxTargets = snapshot.lxSources.filter { PresetResolver.find(it.id) == null || it.id == snapshot.activeLxSourceId }
-        val v1Targets = snapshot.configs.filter { !it.sourceUrl.isNullOrBlank() }
+        // 评审 08：历史遗留的 HTTP 刷新地址停用自动刷新并保留原配置，仅对 HTTPS sourceUrl 执行自动刷新。
+        val v1Targets = snapshot.configs.filter { !it.sourceUrl.isNullOrBlank() && MusicSourceConfig.httpsUri(it.sourceUrl.trim()) != null }
         val builtinCount = snapshot.visibleBuiltins.count { snapshot.isBuiltinEnabled(it.id) }
         val totalTargets = lxTargets.size + v1Targets.size + (if (lxTargets.isEmpty() && v1Targets.isEmpty()) builtinCount else 0)
         if (totalTargets == 0) return@withContext RefreshResult(total = 0, updated = 0, failed = 0)
@@ -405,15 +458,15 @@ internal object MusicSourcePrefs {
             }
         }
 
-        // 2. 更新所有通过链接导入的青律 v1 JSON 源
+        // 2. 更新所有通过 HTTPS 链接导入的青律 v1 JSON 源（逐跳均强制 HTTPS，防降级劫持）
         for (cfg in v1Targets) {
             ensureActive()
             val url = cfg.sourceUrl?.trim().orEmpty()
-            val uri = MusicSourceConfig.httpOrHttpsUri(url)
-            val bytes = uri?.let { downloadWithRedirects(it.toASCIIString(), MAX_FILE_BYTES) }
-            val parsed = bytes?.let { MusicSourceConfig.parse(String(it, Charsets.UTF_8)) }
+            val uri = MusicSourceConfig.httpsUri(url) ?: continue
+            val fetched = fetchRemoteBytesWithRedirects(uri.toASCIIString(), MAX_FILE_BYTES, requireHttps = true)
+            val parsed = fetched?.bytes?.let { MusicSourceConfig.parse(String(it, Charsets.UTF_8)) }
                 ?.takeIf { it.id == cfg.id && it.origin == cfg.origin }
-                ?.copy(sourceUrl = url)
+                ?.copy(sourceUrl = fetched.finalUrl)
             if (parsed != null) {
                 synchronized(this@MusicSourcePrefs) {
                     val cur = observe(context).value
@@ -433,22 +486,24 @@ internal object MusicSourcePrefs {
         RefreshResult(total = totalTargets, updated = updatedCount, failed = failedCount)
     }
 
-    /** 开启/关闭某个自带源或洛雪解锁通道（A~D 自带源与 E/F 解锁通道均支持自由切换）。 */
+    /** 开启/关闭某个自带源或公开扩展源；开启时在同一把锁内原子校验 10 个独立启用名额。 */
     @Synchronized
-    fun setBuiltinEnabled(context: Context, id: String, enabled: Boolean) {
-        if (MusicSourceSelection.ALL_PLATFORMS.none { it.id == id }) return
+    fun setBuiltinEnabled(context: Context, id: String, enabled: Boolean): Boolean {
+        val isOpen = OpenCatalogCatalog.findById(id) != null
+        if (!isOpen && MusicSourceSelection.ALL_PLATFORMS.none { it.id == id }) return false
         val current = observe(context).value
-        val isBase = MusicSourceSelection.ALL_BUILTINS.any { it.id == id }
-        if (isBase && id in current.deletedBuiltins) return
+        val isBase = isOpen || MusicSourceSelection.ALL_BUILTINS.any { it.id == id }
+        if (isBase && id in current.deletedBuiltins) return false
+        if (enabled && !current.canEnableSource(id)) return false
         val nextEnabled = if (isBase) {
             if (enabled) current.enabledBuiltins + id else current.enabledBuiltins - id
         } else {
             current.enabledBuiltins
         }
-        val nextDisabledUnlocked = if (enabled) {
-            current.disabledUnlockedBuiltins - id
-        } else {
-            current.disabledUnlockedBuiltins + id
+        val nextDisabledUnlocked = when {
+            isOpen -> current.disabledUnlockedBuiltins - id
+            enabled -> current.disabledUnlockedBuiltins - id
+            else -> current.disabledUnlockedBuiltins + id
         }
         val nextSelected = if (enabled && current.selectedId == null) id else current.selectedId
         save(
@@ -459,12 +514,14 @@ internal object MusicSourcePrefs {
                 selectedId = nextSelected,
             ),
         )
+        return true
     }
 
-    /** 删除某个自带源（同时关闭并从列表隐藏）。 */
+    /** 删除某个自带源或公开扩展源（同时关闭并从列表隐藏，可在底部一键恢复）。 */
     @Synchronized
     fun deleteBuiltin(context: Context, id: String) {
-        if (MusicSourceSelection.ALL_BUILTINS.none { it.id == id }) return
+        val valid = MusicSourceSelection.ALL_BUILTINS.any { it.id == id } || OpenCatalogCatalog.findById(id) != null
+        if (!valid) return
         val current = observe(context).value
         val nextEnabled = current.enabledBuiltins - id
         val nextDeleted = current.deletedBuiltins + id
@@ -480,14 +537,17 @@ internal object MusicSourcePrefs {
         save(context, current.copy(deletedBuiltins = emptySet()))
     }
 
-    /** 切换/停用当前激活的洛雪 JS 音源（传 null 表示停用全部洛雪源）。 */
+    /** 切换/停用当前激活的洛雪 JS 音源（传 null 表示停用全部洛雪源）；启用时校验 10 名额。 */
     @Synchronized
-    fun setActiveLxSource(context: Context, id: String?) {
+    fun setActiveLxSource(context: Context, id: String?): Boolean {
         val current = observe(context).value
-        if (id != null && current.lxSources.none { it.id == id }) return
-        if (current.activeLxSourceId == id) return
+        if (id != null && current.lxSources.none { it.id == id }) return false
+        if (current.activeLxSourceId == id) return true
+        if (id != null && !current.canEnableSource(id)) return false
         if (id == null) LxJsEngine.release()
-        save(context, current.copy(activeLxSourceId = id))
+        val nextEnabled = if (id != null) current.enabledBuiltins + id else current.enabledBuiltins
+        save(context, current.copy(activeLxSourceId = id, enabledBuiltins = nextEnabled))
+        return true
     }
 
     /** 删除已导入的洛雪 JS 音源及其本地脚本文件。 */
@@ -499,52 +559,28 @@ internal object MusicSourcePrefs {
         save(context, current.withoutResolver(id))
     }
 
-    private fun downloadWithRedirects(initialUrl: String, limit: Int): ByteArray? {
-        var currentUrl = initialUrl
-        for (hop in 0..MAX_REDIRECTS) {
-            var conn: HttpURLConnection? = null
-            try {
-                val uri = MusicSourceConfig.httpOrHttpsUri(currentUrl) ?: return null
-                if (QinlyHttp.validateAndResolveUrl(currentUrl, allowHttp = true, allowPrivateHosts = false) != null) {
-                    return null
-                }
-                conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15_000
-                    readTimeout = 20_000
-                    instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
-                    setRequestProperty("Accept", "*/*")
-                }
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (loc.isEmpty()) return null
-                    currentUrl = URL(uri.toURL(), loc).toExternalForm()
-                    continue
-                }
-                if (code !in 200..299) return null
-                return conn.inputStream.use { readBytes(it, limit) }
-            } catch (_: IOException) {
-                return null
-            } finally {
-                conn?.disconnect()
-            }
-        }
-        return null
-    }
+    internal data class RemoteFetchOutcome(
+        val bytes: ByteArray,
+        val finalUrl: String,
+        val usedHttpOrDowngrade: Boolean,
+    )
 
-    private fun readBytes(input: InputStream, limit: Int): ByteArray? {
-        val bytes = ByteArray(limit + 1)
-        var size = 0
-        while (size < bytes.size) {
-            val count = input.read(bytes, size, bytes.size - size)
-            if (count < 0) break
-            if (count == 0) return null
-            size += count
-        }
-        return if (size <= limit) bytes.copyOf(size) else null
-    }
+    private fun downloadWithRedirects(initialUrl: String, limit: Int): ByteArray? =
+        fetchRemoteBytesWithRedirects(initialUrl, limit, requireHttps = false)?.bytes
 
+    /** 逐跳安全抓取远程配置/脚本（委托 [RemoteSourceFetcher]，保留测试注入签名）。 */
+    internal fun fetchRemoteBytesWithRedirects(
+        initialUrl: String,
+        limit: Int,
+        requireHttps: Boolean,
+        open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+        dnsResolver: (String) -> Array<java.net.InetAddress> = java.net.InetAddress::getAllByName,
+    ): RemoteFetchOutcome? = RemoteSourceFetcher.fetch(initialUrl, limit, requireHttps, open, dnsResolver)
+
+    private fun readBytes(input: InputStream, limit: Int): ByteArray? =
+        RemoteSourceFetcher.readBytes(input, limit)
+
+    /** 导入/更新 v1 JSON：导入不限条数，新项默认关闭（不自动占用 10 名额），更新保留原开关态。 */
     @Synchronized
     private fun install(context: Context, incoming: MusicSourceConfig): ImportResult {
         val current = observe(context).value
@@ -557,31 +593,41 @@ internal object MusicSourcePrefs {
             ImportResult.Updated -> current.configs.map { if (it.id == config.id) config else it }
             else -> return result
         }
-        save(context, current.copy(
-            configs = configs, selectedId = config.id, activeLxSourceId = null,
-            disabledUnlockedBuiltins = current.disabledUnlockedBuiltins - config.id,
-        ))
+        val nextDisabled = when (result) {
+            ImportResult.Imported -> current.disabledUnlockedBuiltins + config.id
+            else -> current.disabledUnlockedBuiltins
+        }
+        save(
+            context,
+            current.copy(
+                configs = configs,
+                disabledUnlockedBuiltins = nextDisabled,
+            ),
+        )
         return result
     }
 
+    /** D2：移除按数量拒导入，保留同 ID 不同根地址的冲突检测与原位更新。 */
     internal fun importResult(configs: List<MusicSourceConfig>, config: MusicSourceConfig, userScripts: Int = 0): ImportResult {
         val existing = configs.firstOrNull { it.id == config.id }
         return when {
             existing != null && existing.origin != config.origin -> ImportResult.Conflict
             existing != null -> ImportResult.Updated
-            configs.size + userScripts >= MAX_USER_SOURCES -> ImportResult.Full
             else -> ImportResult.Imported
         }
     }
 
+    /** 原子切换独立开关：返回 false 表示已满 10 个启用名额，未做暗换。 */
     @Synchronized
-    fun changeOption(context: Context, key: String, enabled: Boolean, select: Boolean = false) {
+    fun changeOption(context: Context, key: String, enabled: Boolean, select: Boolean = false): Boolean {
         val current = observe(context).value
-        if (current.loadingResolverId != null) return
-        val next = current.changeOption(key, enabled, select)
-        if (next == current) return
-        if (current.activeLxSourceId != null && next.activeLxSourceId == null) LxJsEngine.release()
-        save(context, next)
+        if (current.loadingResolverId != null) return false
+        val result = current.changeOptionWithQuota(key, enabled, select)
+        if (result.quotaBlocked) return false
+        if (result.selection == current) return true
+        if (current.activeLxSourceId != null && result.selection.activeLxSourceId == null) LxJsEngine.release()
+        save(context, result.selection)
+        return true
     }
 
     @Synchronized
@@ -602,6 +648,71 @@ internal object MusicSourcePrefs {
         ))
     }
 
+    @Synchronized
+    internal fun mergeMusicFreeCollection(
+        context: Context,
+        items: List<MusicFreeCollectionItem>,
+        collectionUrl: String?,
+    ): CollectionImportSummary {
+        val cur = observe(context).value
+        val (merged, summary) = MusicFreeSourceOps.mergeCollectionItems(cur.mfPlugins, items, collectionUrl)
+        val revivedIds = merged.map { it.id }.toSet()
+        save(context, cur.copy(mfPlugins = merged, deletedBuiltins = cur.deletedBuiltins - revivedIds))
+        return summary
+    }
+
+    @Synchronized
+    internal fun upsertMusicFreePlugin(context: Context, entry: MusicFreePluginEntry): Boolean {
+        val cur = observe(context).value
+        val exists = cur.mfPlugins.any { it.id == entry.id }
+        val next = if (exists) cur.mfPlugins.map { if (it.id == entry.id) entry else it } else cur.mfPlugins + entry
+        save(context, cur.copy(mfPlugins = next, deletedBuiltins = cur.deletedBuiltins - entry.id))
+        return exists
+    }
+
+    @Synchronized
+    fun removeMusicFreePlugin(context: Context, id: String) {
+        val cur = observe(context).value
+        MusicFreeStore.deleteScript(context, id)
+        val isPreset = PresetMusicFreePlugin.find(id) != null
+        save(
+            context,
+            cur.copy(
+                mfPlugins = cur.mfPlugins.filterNot { it.id == id },
+                enabledBuiltins = cur.enabledBuiltins - id,
+                deletedBuiltins = if (isPreset) cur.deletedBuiltins + id else cur.deletedBuiltins,
+                selectedId = cur.selectedId.takeUnless { it == id },
+            ),
+        )
+    }
+
+    @Synchronized
+    internal fun beginPluginLoad(context: Context, id: String, activate: Boolean): MusicSourceSelection? {
+        val cur = observe(context).value
+        if (cur.loadingResolverId != null || id in cur.deletedBuiltins) return null
+        if (activate && !cur.canEnableSource(id)) return cur
+        state.value = cur.copy(loadingResolverId = id)
+        return cur
+    }
+
+    @Synchronized
+    internal fun commitPluginReady(context: Context, entry: MusicFreePluginEntry, activate: Boolean): ResolverResult {
+        val cur = state.value
+        if (cur.loadingResolverId != entry.id || entry.id in cur.deletedBuiltins) return ResolverResult.Busy
+        if (activate && !cur.canEnableSource(entry.id)) return ResolverResult.QuotaFull
+        val nextList = if (cur.mfPlugins.any { it.id == entry.id }) {
+            cur.mfPlugins.map { if (it.id == entry.id) entry else it }
+        } else cur.mfPlugins + entry
+        val nextEnabled = if (activate) cur.enabledBuiltins + entry.id else cur.enabledBuiltins
+        save(context, cur.copy(mfPlugins = nextList, enabledBuiltins = nextEnabled, loadingResolverId = null))
+        return ResolverResult.Ready
+    }
+
+    @Synchronized
+    internal fun endPluginLoad(id: String) {
+        if (state.value.loadingResolverId == id) state.value = state.value.copy(loadingResolverId = null)
+    }
+
     private fun save(context: Context, selection: MusicSourceSelection) {
         val array = JSONArray()
         selection.configs.forEach { array.put(it.toJson()) }
@@ -618,13 +729,16 @@ internal object MusicSourcePrefs {
             .putString(SELECTED, normalizedSelected)
             .apply()
         LxSourceStore.saveEntries(context, normalized.lxSources, normalized.activeLxSourceId)
+        MusicFreeStore.saveEntries(context, normalized.mfPlugins)
         state.value = normalized
+        // 任何音源配置、开关、解析器变更立即递增下载缓存修订号，防止过期直链命中与旧请求回填。
+        OnlineMusicSources.bumpSourceRevision()
     }
 
     private fun parseConfigs(raw: String?): List<MusicSourceConfig> = try {
         val array = JSONArray(raw ?: "[]")
         (0 until array.length()).mapNotNull { i ->
-            array.optJSONObject(i)?.toString()?.let(MusicSourceConfig::parse)
+            array.optJSONObject(i)?.toString()?.let { MusicSourceConfig.parse(it, allowLocalMetadata = true) }
         }
     } catch (_: JSONException) {
         emptyList()

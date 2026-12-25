@@ -2,14 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://qinly.local/schemas/qinly-source-v1.schema.json",
   "title": "Qinly Music Source Config v1",
-  "description": "青律自定义音源 v1 配置文件校验规范（UTF-8 JSON，最大 32 KiB）。",
+  "description": "青律自定义音源 v1 配置文件校验规范（UTF-8 JSON，最大 32 KiB；向前兼容忽略未声明扩展字段，且本地持久化不保留未知字段）。",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["version", "id", "name", "baseUrl", "searchPath", "playPath"],
+  "additionalProperties": true,
+  "required": ["version", "id", "baseUrl", "searchPath", "playPath"],
   "properties": {
     "version": {
+      "type": "integer",
       "const": 1,
-      "description": "协议版本号，固定为 1。"
+      "description": "协议版本号，固定为整数 1。"
     },
     "id": {
       "type": "string",
@@ -17,35 +18,35 @@
       "description": "音源稳定标识，小写字母/数字开头，最多 40 字符。"
     },
     "name": {
-      "type": "string",
-      "minLength": 1,
+      "type": ["string", "null"],
+      "minLength": 0,
       "maxLength": 48,
-      "description": "配置名称（界面按匿名代号显示）。"
+      "description": "配置显示名；省略、null 或空白时导入自动按顺序编号（音源 E…）。"
     },
     "baseUrl": {
       "type": "string",
       "format": "uri",
-      "pattern": "^https://[^/@?#]+(:[0-9]{1,5})?/?$",
+      "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/@?#]+(:[0-9]{1,5})?/?$",
       "description": "HTTPS 根地址，不得包含用户信息、查询串或路径段。"
     },
     "searchPath": {
       "type": "string",
-      "pattern": "^/[A-Za-z0-9._~/-]{1,160}$",
-      "description": "搜索接口路径（不得包含 //、. 或 .. 段）。"
+      "pattern": "^/(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9._~/-]{1,160}$",
+      "description": "搜索接口路径（必须以 / 开头，严禁包含 //、. 或 .. 路径段）。"
     },
     "playPath": {
       "type": "string",
-      "pattern": "^/[A-Za-z0-9._~/-]{1,160}$",
-      "description": "取播放直链接口路径。"
+      "pattern": "^/(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9._~/-]{1,160}$",
+      "description": "取播放直链接口路径（严禁包含 //、. 或 .. 路径段）。"
     },
     "downloadPath": {
       "type": ["string", "null"],
-      "pattern": "^/[A-Za-z0-9._~/-]{1,160}$",
+      "pattern": "^/(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9._~/-]{1,160}$",
       "description": "取下载直链接口路径，省略或 null 表示仅支持播放。"
     },
     "recordingPath": {
       "type": ["string", "null"],
-      "pattern": "^/[A-Za-z0-9._~/-]{1,160}$",
+      "pattern": "^/(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9._~/-]{1,160}$",
       "description": "按 ISRC 查询同录音接口路径，省略或 null 表示不参与跨源 ISRC 查找。"
     }
   }

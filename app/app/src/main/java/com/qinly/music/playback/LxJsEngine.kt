@@ -1,16 +1,21 @@
 package com.qinly.music.playback
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.LxSourceEntry
 import com.qinly.music.data.LxSourceStore
@@ -73,11 +78,11 @@ internal class LxPage(val id: String, val hash: String, val generation: Int, val
     }
 
     @Synchronized
-    fun close() {
+    fun close(reason: String = "released") {
         closed = true
         ready = null
         offlineJob?.cancel()
-        initialized.complete(LxInitReport(false, error = "released"))
+        initialized.complete(LxInitReport(false, error = reason))
         pendingCalls.values.forEach { it.complete(null) }
         pendingCalls.clear()
         activeHttp.values.forEach { runCatching { it.disconnect() } }
@@ -105,14 +110,15 @@ internal object LxJsEngine {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seq = AtomicInteger(1)
     private val generation = AtomicInteger()
-    @Volatile private var currentPage: LxPage? = null
-    private var webView: WebView? = null
+    private val lifecycle = LxRendererLifecycle<WebView>()
 
-    private fun isCurrent(page: LxPage) = page.isCurrent(currentPage, generation.get())
+    private fun isCurrent(page: LxPage) = lifecycle.isCurrent(page, generation.get())
+
+    private fun activeWebView(page: LxPage): WebView? = lifecycle.activeViewFor(page, generation.get())
 
     internal fun initTimeoutMs(id: String): Long = INIT_TIMEOUT_MS
 
-    /** 构造标准兼容脚本 `musicInfo` 键值（纯 JVM 可测），覆盖常见曲目标识字段名。 */
+    /** 构造标准兼容脚本 `musicInfo` 键值（纯 JVM 可测）。 */
     internal fun buildMusicInfoFields(platform: String, remoteId: String, track: Track): Map<String, Any> {
         val sec = (track.durationMs / 1000L).coerceAtLeast(0L)
         val interval = if (sec > 0) "%02d:%02d".format(sec / 60, sec % 60) else track.duration
@@ -247,7 +253,7 @@ internal object LxJsEngine {
         val ticket = generation.get()
         if (AppPrefs.offlineOnly(app)) return null
         val hash = withContext(Dispatchers.Default) { md5Hex(rawScript) }
-        fun reusable() = currentPage?.takeIf {
+        fun reusable() = lifecycle.activePage()?.takeIf {
             !forceReload && isCurrent(it) && it.id == entry.id && it.hash == hash
         }
         reusable()?.let { return it }
@@ -263,23 +269,22 @@ internal object LxJsEngine {
             reusable()?.let { return@withContext it }
             closeOnMain()
             val page = LxPage(entry.id, hash, ticket) { !AppPrefs.offlineOnly(app) }
-            currentPage = page
             try {
-                createWebViewOnMain(app, page)
-                webView?.loadDataWithBaseURL("https://lx.qinly.local/", html, "text/html", "UTF-8", null)
+                val view = createWebViewOnMain(app, page)
+                view.loadDataWithBaseURL("https://lx.qinly.local/", html, "text/html", "UTF-8", null)
             } catch (e: RuntimeException) {
                 Log.w(TAG, "WebView unavailable: ${e.javaClass.simpleName}")
-                closeOnMain()
+                if (lifecycle.activePage() === page) closeOnMain() else page.close("unavailable")
                 return@withContext null
             }
             page.offlineJob = ioScope.launch {
                 AppPrefs.offlineOnlyFlow(app).first { it }
-                withContext(Dispatchers.Main.immediate) { if (currentPage === page) closeOnMain() }
+                withContext(Dispatchers.Main.immediate) { if (lifecycle.activePage() === page) closeOnMain() }
             }
             ioScope.launch {
                 val result = withTimeoutOrNull(initTimeoutMs(entry.id)) { page.initialized.await() }
                 if (result?.ok != true) withContext(Dispatchers.Main.immediate) {
-                    if (currentPage === page) {
+                    if (lifecycle.activePage() === page) {
                         page.finish(LxInitReport(false, error = "init timeout"))
                         if (page.ready == null) closeOnMain()
                     }
@@ -329,7 +334,7 @@ internal object LxJsEngine {
     }
 
     suspend fun invokeAction(source: String, action: String, info: JSONObject): String? =
-        currentPage?.let { invokeAction(it, source, action, info) }
+        lifecycle.activePage()?.let { invokeAction(it, source, action, info) }
 
     private suspend fun invokeAction(page: LxPage, source: String, action: String, info: JSONObject): String? {
         if (!isCurrent(page) || page.ready == null) return null
@@ -345,8 +350,9 @@ internal object LxJsEngine {
         page.pendingCalls[callId] = deferred
         return try {
             mainHandler.post {
-                if (!isCurrent(page)) deferred.complete(null)
-                else if (page.pendingCalls[callId] === deferred) webView?.evaluateJavascript(js, null)
+                val view = activeWebView(page)
+                if (view == null) deferred.complete(null)
+                else if (page.pendingCalls[callId] === deferred) view.evaluateJavascript(js, null)
             }
             withTimeoutOrNull(CALL_TIMEOUT_MS) { deferred.await() }?.takeIf { isCurrent(page) }
         } finally {
@@ -356,25 +362,25 @@ internal object LxJsEngine {
 
     fun release() {
         generation.incrementAndGet()
-        mainHandler.post { if (currentPage?.generation != generation.get()) closeOnMain() }
+        mainHandler.post { if (lifecycle.activePage()?.generation != generation.get()) closeOnMain() }
     }
 
     private fun closeOnMain() {
-        val page = currentPage
-        currentPage = null
-        page?.close()
-        webView?.apply {
-            stopLoading()
-            removeJavascriptInterface("QinlyBridge")
-            destroy()
+        val slot = lifecycle.detachActive() ?: return
+        slot.page.close()
+        if (slot.markDestroyed()) {
+            val view = slot.view
+            view.stopLoading()
+            view.removeJavascriptInterface("QinlyBridge")
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroy()
         }
-        webView = null
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebViewOnMain(appContext: Context, page: LxPage) {
+    private fun createWebViewOnMain(appContext: Context, page: LxPage): WebView {
         val wv = WebView(appContext)
-        webView = wv
+        val slot = lifecycle.activate(page, wv)
         wv.apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = false
@@ -390,7 +396,42 @@ internal object LxJsEngine {
                     return true
                 }
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                webViewClient = RendererGoneWebViewClient(slot)
+            }
             addJavascriptInterface(Bridge(page), "QinlyBridge")
+        }
+        return wv
+    }
+
+    /** 渲染进程崩溃或系统回收时仅清理回调对应实例；子类与调用点受 API 26 守卫。 */
+    private fun handleRendererGone(slot: LxRendererSlot<WebView>, didCrash: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { handleRendererGone(slot, didCrash) }
+            return
+        }
+        // 并发：主线程串行清理回调所属槽位，旧代回调不会清除新页，等待者由 page.close 立即结束。
+        val wasActive = lifecycle.onRendererGone(slot, didCrash) { goneSlot ->
+            val view = goneSlot.view
+            runCatching {
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+            }.onFailure { e ->
+                Log.w(TAG, "WebView destroy failed: ${e.javaClass.simpleName}")
+            }
+        }
+        Log.w(TAG, "WebView renderer gone crash=$didCrash active=$wasActive")
+    }
+
+    @TargetApi(Build.VERSION_CODES.O)
+    private class RendererGoneWebViewClient(private val slot: LxRendererSlot<WebView>) : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            // 并发：按槽位定位失效 WebView 并转主线程销毁，已接管则必须返回 true。
+            if (view != null && view !== slot.view) {
+                Log.w(TAG, "WebView renderer gone view mismatch")
+            }
+            handleRendererGone(slot, detail?.didCrash() == true)
+            return true
         }
     }
 
@@ -413,7 +454,7 @@ internal object LxJsEngine {
                 if (!isCurrent(page)) return@launch
                 val response = LxHttpBridge.executeHttpJson(page, reqId, url, optionsJson, ::isCurrent)
                 val js = "window.__qinlyHttpDone && window.__qinlyHttpDone(${JSONObject.quote(reqId)}, ${JSONObject.quote(response)});"
-                mainHandler.post { if (isCurrent(page)) webView?.evaluateJavascript(js, null) }
+                mainHandler.post { activeWebView(page)?.evaluateJavascript(js, null) }
             }
         }
 

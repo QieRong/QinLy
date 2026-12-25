@@ -135,7 +135,7 @@ class ReplayGainTest {
 
         // 1. 0.5x 衰减（flush 对齐斜坡后立即稳定在 0.5x）
         processor.setTargetLinearGain(0.5f)
-        processor.flush()
+        processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
         val input16 = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).apply {
             putShort(20_000)
             putShort(-10_000)
@@ -152,7 +152,7 @@ class ReplayGainTest {
 
         // 2. 正增益 3.0x 饱和防溢出夹紧（不发生 Short 回绕变负）
         processor.setTargetLinearGain(3.0f)
-        processor.flush()
+        processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
         val hot16 = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).apply {
             putShort(20_000)
             putShort(-20_000)
@@ -167,7 +167,7 @@ class ReplayGainTest {
         val formatFloat = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT)
         assertEquals(formatFloat, processor.configure(formatFloat))
         processor.setTargetLinearGain(2.0f)
-        processor.flush()
+        processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
         val inFloat = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).apply {
             putFloat(0.75f)
             putFloat(-0.25f)

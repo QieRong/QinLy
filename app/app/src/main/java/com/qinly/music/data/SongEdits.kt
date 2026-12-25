@@ -27,6 +27,7 @@ internal data class StoredSongEdit(
     val lyrics: String? = null,
     val artworkUri: String? = null,
     val lyricOffsetMs: Long = 0L,
+    val originalFingerprint: TrackFingerprint? = null,
 )
 
 internal object SongEdits {
@@ -49,7 +50,8 @@ internal object SongEdits {
     }
 
     fun save(context: Context, track: Track, edit: SongEdit) {
-        val existingOffset = read(context, keyFor(track))?.optLong("lyric_offset_ms", 0L) ?: 0L
+        val existing = read(context, keyFor(track))
+        val existingOffset = existing?.optLong("lyric_offset_ms", 0L) ?: 0L
         val effectiveOffset = LyricScrollPolicy.clampOffset(
             if (edit.lyricOffsetMs != 0L) edit.lyricOffsetMs else existingOffset,
         )
@@ -60,11 +62,14 @@ internal object SongEdits {
             .put("artwork", edit.artworkUri)
         if (edit.lyrics.isNullOrBlank()) data.remove("lyrics") else data.put("lyrics", edit.lyrics)
         if (effectiveOffset != 0L) data.put("lyric_offset_ms", effectiveOffset)
+        preserveOriginalFingerprint(data, existing, track)
         write(context, keyFor(track), data)
     }
 
     fun saveLyrics(context: Context, track: Track, lyrics: String) {
-        val data = read(context, keyFor(track)) ?: JSONObject()
+        val existing = read(context, keyFor(track))
+        val data = existing ?: JSONObject()
+        preserveOriginalFingerprint(data, existing, track)
         write(context, keyFor(track), data.put("lyrics", lyrics))
     }
 
@@ -76,16 +81,18 @@ internal object SongEdits {
     fun setLyricOffsetMs(context: Context, track: Track, offsetMs: Long) {
         val clamped = LyricScrollPolicy.clampOffset(offsetMs)
         val key = keyFor(track)
-        val data = read(context, key) ?: JSONObject()
+        val existing = read(context, key)
+        val data = existing ?: JSONObject()
         if (clamped == 0L) {
             data.remove("lyric_offset_ms")
-            if (data.length() == 0) {
+            if (hasNoEditableFields(data)) {
                 preferences(context).edit().remove(key).apply()
                 changes.value++
                 return
             }
         } else {
             data.put("lyric_offset_ms", clamped)
+            preserveOriginalFingerprint(data, existing, track)
         }
         write(context, key, data)
     }
@@ -105,6 +112,7 @@ internal object SongEdits {
                     lyrics = json.optString("lyrics").takeUnless { json.isNull("lyrics") || it.isBlank() },
                     artworkUri = json.optString("artwork").takeUnless { json.isNull("artwork") || it.isBlank() },
                     lyricOffsetMs = LyricScrollPolicy.clampOffset(json.optLong("lyric_offset_ms", 0L)),
+                    originalFingerprint = readFingerprint(json.optJSONObject("orig_fp")),
                 )
                 if (entry.title != null || entry.artist != null || entry.album != null ||
                     entry.lyrics != null || entry.artworkUri != null || entry.lyricOffsetMs != 0L
@@ -142,6 +150,11 @@ internal object SongEdits {
             if (clamped != 0L && (overwrite || base.optLong("lyric_offset_ms", 0L) == 0L)) {
                 base.put("lyric_offset_ms", clamped)
             }
+            entry.originalFingerprint?.let { fp ->
+                if (overwrite || base.optJSONObject("orig_fp") == null) {
+                    base.put("orig_fp", encodeFingerprint(fp))
+                }
+            }
             if (base.length() > 0) editor.putString(entry.key, base.toString())
         }
         check(editor.commit()) { "Song edits restore failed" }
@@ -169,6 +182,56 @@ internal object SongEdits {
     fun selectLyricsFolder(context: Context, uri: Uri) {
         preferences(context).edit().putString(PREF_KEY_LYRICS_FOLDER, uri.toString()).apply()
         changes.value++
+    }
+
+    private fun preserveOriginalFingerprint(target: JSONObject, existing: JSONObject?, track: Track) {
+        val prev = existing?.optJSONObject("orig_fp")
+        if (prev != null) {
+            target.put("orig_fp", prev)
+            return
+        }
+        // 仅在首次保存本地曲目编辑时采集原始曲库元数据，绝不拿修改后的显示名覆盖原名。
+        if (track.source != TrackSource.Local || track.title.isBlank()) return
+        target.put(
+            "orig_fp",
+            encodeFingerprint(
+                TrackFingerprint(
+                    originalId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    durationMs = track.durationMs,
+                ),
+            ),
+        )
+    }
+
+    private fun hasNoEditableFields(data: JSONObject): Boolean =
+        data.optString("title").isBlank() &&
+            data.optString("artist").isBlank() &&
+            data.optString("album").isBlank() &&
+            data.optString("lyrics").isBlank() &&
+            data.optString("artwork").isBlank() &&
+            data.optLong("lyric_offset_ms", 0L) == 0L
+
+    private fun encodeFingerprint(fp: TrackFingerprint): JSONObject = JSONObject()
+        .put("originalId", fp.originalId)
+        .put("title", fp.title)
+        .put("artist", fp.artist)
+        .put("album", fp.album)
+        .put("durationMs", fp.durationMs)
+
+    private fun readFingerprint(obj: JSONObject?): TrackFingerprint? {
+        if (obj == null) return null
+        val origId = obj.optString("originalId").trim().takeIf(String::isNotBlank) ?: return null
+        val title = obj.optString("title").trim().takeIf(String::isNotBlank) ?: return null
+        return TrackFingerprint(
+            originalId = origId,
+            title = title,
+            artist = obj.optString("artist").orEmpty(),
+            album = obj.optString("album").orEmpty(),
+            durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+        )
     }
 
     private fun preferences(context: Context) = context.getSharedPreferences("song_edits", Context.MODE_PRIVATE)

@@ -194,13 +194,18 @@ fun LyricsView(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        track.artist,
-                        style = AppTypography.bodySmall,
-                        color = palette.onBackgroundMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val metaLine = remember(track.artist, track.album) {
+                        listOf(track.artist, track.album).filter(String::isNotBlank).joinToString(" · ")
+                    }
+                    if (metaLine.isNotEmpty()) {
+                        Text(
+                            metaLine,
+                            style = AppTypography.bodySmall,
+                            color = palette.onBackgroundMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (hasRomaji) {
                     LyricModeToggle(

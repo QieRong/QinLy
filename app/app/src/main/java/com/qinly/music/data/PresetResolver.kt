@@ -54,4 +54,4 @@ internal fun LxInitReport.canResolvePreset(): Boolean =
         MusicSourceSelection.ALL_PLATFORMS.any { it.platformCode.equals(p, ignoreCase = true) }
     }
 
-internal enum class ResolverResult { Ready, Offline, Unavailable, Changed, Invalid, Busy }
+internal enum class ResolverResult { Ready, Offline, Unavailable, Changed, Invalid, Busy, QuotaFull }

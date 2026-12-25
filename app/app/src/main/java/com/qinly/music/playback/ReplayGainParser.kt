@@ -46,7 +46,6 @@ internal object ReplayGainParser {
 
     /** 从 ExoPlayer 当前选中音频轨的 Format.metadata 抽取 ReplayGain 字段（零 I/O）。 */
     @OptIn(UnstableApi::class)
-    @Suppress("DEPRECATION")
     fun extractFromTracks(tracks: Tracks): ReplayGainTags? {
         val pairs = mutableListOf<Pair<String, String>>()
         for (group in tracks.groups) {
@@ -66,11 +65,6 @@ internal object ReplayGainParser {
                             }
                         }
                         is VorbisComment -> {
-                            if (entry.key.isNotBlank() && entry.value.isNotBlank()) {
-                                pairs += entry.key to entry.value
-                            }
-                        }
-                        is androidx.media3.extractor.metadata.flac.VorbisComment -> {
                             if (entry.key.isNotBlank() && entry.value.isNotBlank()) {
                                 pairs += entry.key to entry.value
                             }

@@ -62,10 +62,10 @@ internal fun TrackArtwork(
     val artworkTick by artworkRevision
     val display = remember(track, edit) { edit?.applyTo(track) ?: track }
     // 命中内存缓存时首帧同步出图，避免切歌或滑动复现先闪占位渐变块。
-    val initialCached = remember(track.id, track.uri, override, track.artworkUrl, display.title, display.artist, pixels, artworkTick) {
+    val initialCached = remember(track.id, track.uri, override, track.artworkUrl, display.title, display.artist, display.album, pixels, artworkTick) {
         peekCachedTrackArtwork(context, track, override, pixels)
     }
-    val artwork = remember(track.id, track.uri, override, track.artworkUrl, display.title, display.artist, pixels, artworkTick) {
+    val artwork = remember(track.id, track.uri, override, track.artworkUrl, display.title, display.artist, display.album, pixels, artworkTick) {
         mutableStateOf(initialCached)
     }
     LaunchedEffect(artwork) {
@@ -73,7 +73,7 @@ internal fun TrackArtwork(
             onBitmapLoaded?.invoke(initialCached)
             return@LaunchedEffect
         }
-        val loaded = loadTrackArtwork(context, track, override, pixels) { matchingAlbumUris(track, latestLocalTracks) }
+        val loaded = loadTrackArtwork(context, track, override, pixels) { matchingAlbumUris(display, latestLocalTracks) }
         artwork.value = loaded
         onBitmapLoaded?.invoke(loaded)
     }

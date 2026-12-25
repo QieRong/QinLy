@@ -62,7 +62,7 @@ class SourceSearchPagesTest {
         assertEquals(ImportResult.Updated, MusicSourcePrefs.importResult(full, changed))
         assertEquals(track.id, changed.trackId("1"))
         assertEquals(ImportResult.Conflict, MusicSourcePrefs.importResult(full, first.copy(origin = other.origin)))
-        assertEquals(ImportResult.Full, MusicSourcePrefs.importResult(full, other))
+        assertEquals(ImportResult.Imported, MusicSourcePrefs.importResult(full, other))
     }
 
     @Test fun importedDownloadsRespectTrackPermissionAndNeverFallThroughToTheBuiltInSource() = runBlocking {

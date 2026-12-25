@@ -192,7 +192,7 @@ internal fun SettingsScreen(
 
     val versionName = remember(context) {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-            .getOrNull().orEmpty().ifBlank { "0.7.0.1" }
+            .getOrNull().orEmpty().ifBlank { "0.7.0.3" }
     }
     val languageSummary = remember(lang, s) { AppLanguage.displaySummary(lang, s) }
 
@@ -352,6 +352,9 @@ internal fun SettingsScreen(
                         .toggleable(value = wifiOnly, enabled = onBack != null, role = Role.Switch) {
                             wifiOnly = it
                             AppPrefs.setWifiDownloadsOnly(context, it)
+                            if (it && !com.qinly.music.playback.isDownloadWifiAllowed(context)) {
+                                Downloader.pauseActiveForPolicy(Downloader.WIFI_REQUIRED)
+                            }
                         }
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,

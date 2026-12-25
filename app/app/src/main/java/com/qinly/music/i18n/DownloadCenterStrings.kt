@@ -8,8 +8,12 @@ internal data class DownloadCenterStrings(
     val noDownloadTasks: String,
     val noDownloadTasksHint: String,
     val activeSection: String,
+    val pausedSection: String,
     val failedSection: String,
     val completedSection: String,
+    val pauseDownload: String,
+    val resumeDownload: String,
+    val resumeAll: String,
     val retryAll: String,
     val clearCompleted: String,
     val removeRecord: String,
@@ -24,6 +28,7 @@ internal data class DownloadCenterStrings(
     val testConnection: String,
     val testingConnection: String,
     val testSuccess: (Long) -> String,
+    val testSearchSuccess: (Int, Long) -> String,
     val testLxResult: (Int, Int, Long) -> String,
     val testFailed: (String) -> String,
     val parsedScriptsSection: String,
@@ -62,8 +67,12 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             noDownloadTasks = "暂无下载任务",
             noDownloadTasksHint = "在搜索、榜单、歌单或播放页点击下载图标即可离线保存到本地音乐库",
             activeSection = "进行中",
+            pausedSection = "已暂停",
             failedSection = "待重试",
             completedSection = "已完成",
+            pauseDownload = "暂停下载",
+            resumeDownload = "继续下载",
+            resumeAll = "全部继续",
             retryAll = "全部重试",
             clearCompleted = "清空已完成",
             removeRecord = "移除记录",
@@ -77,10 +86,11 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "下载在线曲目",
             testConnection = "测试连接",
             testingConnection = "正在测试连接…",
-            testSuccess = { ms -> "连接正常 · ${ms}ms" },
+            testSuccess = { ms -> "接口可达 · ${ms}ms（未验证播放）" },
+            testSearchSuccess = { parsed, ms -> "可搜索 · 解析 $parsed 首 · ${ms}ms（未验证播放）" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "测试完成：$ok/$total 个通道可用 · ${ms}ms"
-                else "连接失效：0/$total 个通道可用（后端可能已下线）"
+                if (ok > 0) "已解析：$ok/$total 个通道出链 · ${ms}ms（未验证播放）"
+                else "解析失效：0/$total 个通道出链（后端可能已下线）"
             },
             testFailed = { reason -> "连接失败 · $reason" },
             parsedScriptsSection = "外部音源",
@@ -116,8 +126,12 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             noDownloadTasks = "暫無下載任務",
             noDownloadTasksHint = "在搜尋、榜單、歌單或播放頁點擊下載圖示即可離線儲存到本機音樂庫",
             activeSection = "進行中",
+            pausedSection = "已暫停",
             failedSection = "待重試",
             completedSection = "已完成",
+            pauseDownload = "暫停下載",
+            resumeDownload = "繼續下載",
+            resumeAll = "全部繼續",
             retryAll = "全部重試",
             clearCompleted = "清空已完成",
             removeRecord = "移除紀錄",
@@ -131,10 +145,11 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "下載線上曲目",
             testConnection = "測試連線",
             testingConnection = "正在測試連線…",
-            testSuccess = { ms -> "連線正常 · ${ms}ms" },
+            testSuccess = { ms -> "介面可達 · ${ms}ms（未驗證播放）" },
+            testSearchSuccess = { parsed, ms -> "可搜尋 · 解析 $parsed 首 · ${ms}ms（未驗證播放）" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "測試完成：$ok/$total 個通道可用 · ${ms}ms"
-                else "連線失效：0/$total 個通道可用（服務可能已下線）"
+                if (ok > 0) "已解析：$ok/$total 個通道出鏈 · ${ms}ms（未驗證播放）"
+                else "解析失效：0/$total 個通道出鏈（服務可能已下線）"
             },
             testFailed = { reason -> "連線失敗 · $reason" },
             parsedScriptsSection = "外部音源",
@@ -170,8 +185,12 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             noDownloadTasks = "ダウンロード履歴はありません",
             noDownloadTasksHint = "検索・ランキング・プレイリスト・再生画面のダウンロードアイコンから保存できます",
             activeSection = "進行中",
+            pausedSection = "一時停止中",
             failedSection = "再試行待ち",
             completedSection = "完了",
+            pauseDownload = "一時停止",
+            resumeDownload = "再開",
+            resumeAll = "すべて再開",
             retryAll = "すべて再試行",
             clearCompleted = "完了を削除",
             removeRecord = "履歴を削除",
@@ -185,10 +204,11 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "オンライン曲をダウンロード",
             testConnection = "接続テスト",
             testingConnection = "接続を確認中…",
-            testSuccess = { ms -> "接続正常 · ${ms}ms" },
+            testSuccess = { ms -> "到達可能 · ${ms}ms（再生未確認）" },
+            testSearchSuccess = { parsed, ms -> "検索可 · ${parsed}件解析 · ${ms}ms（再生未確認）" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "確認完了：$ok/$total チャンネル利用可能 · ${ms}ms"
-                else "接続不可：0/$total チャンネル利用可能"
+                if (ok > 0) "解析成功：$ok/$total チャンネル · ${ms}ms（再生未確認）"
+                else "解析不可：0/$total チャンネル利用可能"
             },
             testFailed = { reason -> "接続失敗 · $reason" },
             parsedScriptsSection = "外部ソース",
@@ -217,15 +237,19 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             fileDeleteCancelledKept = "削除をキャンセルしました。履歴とファイルは保持されます",
             completedCleared = "完了履歴を消去しました",
             noCompletedToClear = "消去できる完了履歴はありません",
-            errorLabel = { code -> enErrorLabel(code) },
+            errorLabel = { code -> jaErrorLabel(code) },
         )
         KoStrings -> DownloadCenterStrings(
             downloadManager = "다운로드 관리",
             noDownloadTasks = "다운로드 작업이 없습니다",
             noDownloadTasksHint = "검색, 차트, 재생목록 또는 플레이어에서 다운로드 아이콘을 눌러 저장하세요",
             activeSection = "진행 중",
+            pausedSection = "일시정지됨",
             failedSection = "재시도 필요",
             completedSection = "완료됨",
+            pauseDownload = "일시정지",
+            resumeDownload = "이어받기",
+            resumeAll = "모두 이어받기",
             retryAll = "모두 재시도",
             clearCompleted = "완료 항목 지우기",
             removeRecord = "기록 삭제",
@@ -239,9 +263,10 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "온라인 곡 다운로드",
             testConnection = "연결 테스트",
             testingConnection = "연결 확인 중…",
-            testSuccess = { ms -> "연결 정상 · ${ms}ms" },
+            testSuccess = { ms -> "연결됨 · ${ms}ms (재생 미확인)" },
+            testSearchSuccess = { parsed, ms -> "검색 가능 · ${parsed}곡 파싱 · ${ms}ms (재생 미확인)" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "테스트 완료: $ok/$total 채널 사용 가능 · ${ms}ms"
+                if (ok > 0) "링크 확인: $ok/$total 채널 · ${ms}ms (재생 미확인)"
                 else "연결 실패: 0/$total 채널 사용 가능"
             },
             testFailed = { reason -> "연결 실패 · $reason" },
@@ -271,15 +296,19 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             fileDeleteCancelledKept = "삭제를 취소했습니다. 기록과 파일은 유지됩니다",
             completedCleared = "완료 기록을 지웠습니다",
             noCompletedToClear = "지울 완료 기록이 없습니다",
-            errorLabel = { code -> enErrorLabel(code) },
+            errorLabel = { code -> koErrorLabel(code) },
         )
         EsStrings -> DownloadCenterStrings(
             downloadManager = "Descargas",
             noDownloadTasks = "Sin descargas",
             noDownloadTasksHint = "Toca el icono de descarga en Búsqueda, listas o el reproductor para guardar canciones",
             activeSection = "En curso",
+            pausedSection = "En pausa",
             failedSection = "Pendientes de reintento",
             completedSection = "Completadas",
+            pauseDownload = "Pausar",
+            resumeDownload = "Reanudar",
+            resumeAll = "Reanudar todo",
             retryAll = "Reintentar todo",
             clearCompleted = "Limpiar completadas",
             removeRecord = "Quitar",
@@ -293,9 +322,10 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "Descargar pistas en línea",
             testConnection = "Probar conexión",
             testingConnection = "Probando conexión…",
-            testSuccess = { ms -> "Conexión correcta · ${ms}ms" },
+            testSuccess = { ms -> "Accesible · ${ms}ms (reproducción sin probar)" },
+            testSearchSuccess = { parsed, ms -> "Búsqueda ok · $parsed pistas · ${ms}ms (sin probar audio)" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "Prueba lista: $ok/$total canales activos · ${ms}ms"
+                if (ok > 0) "Enlaces ok: $ok/$total canales · ${ms}ms (sin probar audio)"
                 else "Sin servicio: 0/$total canales disponibles"
             },
             testFailed = { reason -> "Error de conexión · $reason" },
@@ -325,15 +355,19 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             fileDeleteCancelledKept = "Eliminación cancelada. Se conservan el registro y el archivo.",
             completedCleared = "Registros completados eliminados",
             noCompletedToClear = "No hay registros completados para limpiar",
-            errorLabel = { code -> enErrorLabel(code) },
+            errorLabel = { code -> esErrorLabel(code) },
         )
         else -> DownloadCenterStrings(
             downloadManager = "Downloads",
             noDownloadTasks = "No downloads yet",
             noDownloadTasksHint = "Tap the download icon in Search, charts, playlists, or Player to save tracks offline",
             activeSection = "Active",
+            pausedSection = "Paused",
             failedSection = "Needs retry",
             completedSection = "Completed",
+            pauseDownload = "Pause",
+            resumeDownload = "Resume",
+            resumeAll = "Resume all",
             retryAll = "Retry all",
             clearCompleted = "Clear completed",
             removeRecord = "Remove",
@@ -347,9 +381,10 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
             downloadOnlineTracks = "Download online tracks",
             testConnection = "Test connection",
             testingConnection = "Testing connection…",
-            testSuccess = { ms -> "Connected · ${ms}ms" },
+            testSuccess = { ms -> "Reachable · ${ms}ms (playback unverified)" },
+            testSearchSuccess = { parsed, ms -> "Searchable · $parsed parsed · ${ms}ms (playback unverified)" },
             testLxResult = { ok, total, ms ->
-                if (ok > 0) "Test passed: $ok/$total channels reachable · ${ms}ms"
+                if (ok > 0) "Resolved: $ok/$total channels · ${ms}ms (playback unverified)"
                 else "Unreachable: 0/$total channels available"
             },
             testFailed = { reason -> "Test failed · $reason" },
@@ -385,7 +420,10 @@ internal val AppStrings.downloadCenter: DownloadCenterStrings
 
 private fun zhErrorLabel(code: String?): String = when {
     code == null -> "下载失败，请重试"
-    code == Downloader.WIFI_REQUIRED -> "仅允许 Wi-Fi 下载，请切换 Wi-Fi 后重试"
+    code == Downloader.OFFLINE_PAUSED -> "已切换为离线模式，下载已暂停，关闭离线后点击继续"
+    code == Downloader.USER_PAUSED -> "已手动暂停，点击继续续传"
+    code == Downloader.WIFI_REQUIRED -> "仅允许 Wi-Fi 下载，已暂停，切换 Wi-Fi 后点击继续"
+    code == Downloader.SOURCE_UNAVAILABLE -> "所选音源已停用、删除或未开放下载"
     code == Downloader.LINK_UNAVAILABLE -> "暂无可用下载直链，可尝试切换其他音源"
     code == Downloader.INVALID_AUDIO -> "音频格式校验未通过"
     code == Downloader.WRITE_REQUIRED -> "缺少存储写入权限"
@@ -395,14 +433,17 @@ private fun zhErrorLabel(code: String?): String = when {
     code == Downloader.REDIRECT_BLOCKED -> "重定向目标被安全策略拦截"
     code == Downloader.LENGTH_MISMATCH -> "文件传输长度不完整，请重试"
     code == Downloader.IMPORT_FAILED -> "写入本地音乐库失败"
-    code == Downloader.INTERRUPTED -> "上次下载因应用退出中断，点击继续续传"
+    code == Downloader.INTERRUPTED -> "上次下载因服务或应用中断，点击继续续传"
     code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "服务端返回 HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
     else -> "网络异常，请重试"
 }
 
 private fun zhHantErrorLabel(code: String?): String = when {
     code == null -> "下載失敗，請重試"
-    code == Downloader.WIFI_REQUIRED -> "僅允許 Wi-Fi 下載，請切換 Wi-Fi 後重試"
+    code == Downloader.OFFLINE_PAUSED -> "已切換為離線模式，下載已暫停，關閉離線後點擊繼續"
+    code == Downloader.USER_PAUSED -> "已手動暫停，點擊繼續續傳"
+    code == Downloader.WIFI_REQUIRED -> "僅允許 Wi-Fi 下載，已暫停，切換 Wi-Fi 後點擊繼續"
+    code == Downloader.SOURCE_UNAVAILABLE -> "所選音源已停用、刪除或未開放下載"
     code == Downloader.LINK_UNAVAILABLE -> "暫無可用下載直鏈，可嘗試切換其他音源"
     code == Downloader.INVALID_AUDIO -> "音訊格式驗證未通過"
     code == Downloader.WRITE_REQUIRED -> "缺少儲存寫入權限"
@@ -412,14 +453,77 @@ private fun zhHantErrorLabel(code: String?): String = when {
     code == Downloader.REDIRECT_BLOCKED -> "重新導向目標被安全策略攔截"
     code == Downloader.LENGTH_MISMATCH -> "檔案傳輸長度不完整，請重試"
     code == Downloader.IMPORT_FAILED -> "寫入本機音樂庫失敗"
-    code == Downloader.INTERRUPTED -> "上次下載因應用退出中斷，點擊繼續續傳"
+    code == Downloader.INTERRUPTED -> "上次下載因服務或應用中斷，點擊繼續續傳"
     code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "伺服器回應 HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
     else -> "網路異常，請重試"
 }
 
+private fun jaErrorLabel(code: String?): String = when {
+    code == null -> "ダウンロードに失敗しました"
+    code == Downloader.OFFLINE_PAUSED -> "オフラインのため一時停止中。解除後に再開してください"
+    code == Downloader.USER_PAUSED -> "一時停止中。タップして再開"
+    code == Downloader.WIFI_REQUIRED -> "Wi-Fi 専用設定のため一時停止中。Wi-Fi 接続後に再開してください"
+    code == Downloader.SOURCE_UNAVAILABLE -> "選択した音源は無効、削除済み、またはダウンロード非対応です"
+    code == Downloader.LINK_UNAVAILABLE -> "ダウンロードリンクを取得できません。別の音源をお試しください"
+    code == Downloader.INVALID_AUDIO -> "音声形式の検証に失敗しました"
+    code == Downloader.WRITE_REQUIRED -> "ストレージの書き込み権限が必要です"
+    code == Downloader.DISK_FULL -> "空き容量が不足しています"
+    code == Downloader.FILE_TOO_LARGE -> "200 MB の安全上限を超えています"
+    code == Downloader.DOWNLOAD_TIMEOUT -> "タイムアウトしました。再試行してください"
+    code == Downloader.REDIRECT_BLOCKED -> "安全ポリシーによりリダイレクトをブロックしました"
+    code == Downloader.LENGTH_MISMATCH -> "転送サイズが不完全です。再試行してください"
+    code == Downloader.IMPORT_FAILED -> "ライブラリへの保存に失敗しました"
+    code == Downloader.INTERRUPTED -> "前回の中断から再開できます"
+    code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
+    else -> "ネットワークエラーです。再試行してください"
+}
+
+private fun koErrorLabel(code: String?): String = when {
+    code == null -> "다운로드에 실패했습니다"
+    code == Downloader.OFFLINE_PAUSED -> "오프라인 모드로 일시정지됨. 해제 후 이어받으세요"
+    code == Downloader.USER_PAUSED -> "일시정지됨. 눌러서 이어받기"
+    code == Downloader.WIFI_REQUIRED -> "Wi-Fi 전용 설정으로 일시정지됨. Wi-Fi 연결 후 이어받으세요"
+    code == Downloader.SOURCE_UNAVAILABLE -> "선택한 음원이 비활성화되었거나 삭제되었거나 다운로드를 지원하지 않습니다"
+    code == Downloader.LINK_UNAVAILABLE -> "다운로드 링크가 없습니다. 다른 음원을 시도해 보세요"
+    code == Downloader.INVALID_AUDIO -> "오디오 파일 검증에 실패했습니다"
+    code == Downloader.WRITE_REQUIRED -> "저장소 쓰기 권한이 필요합니다"
+    code == Downloader.DISK_FULL -> "저장 공간이 부족합니다"
+    code == Downloader.FILE_TOO_LARGE -> "200 MB 안전 한도를 초과했습니다"
+    code == Downloader.DOWNLOAD_TIMEOUT -> "시간이 초과되었습니다. 다시 시도하세요"
+    code == Downloader.REDIRECT_BLOCKED -> "보안 정책으로 리디렉션이 차단되었습니다"
+    code == Downloader.LENGTH_MISMATCH -> "전송 길이가 일치하지 않습니다. 다시 시도하세요"
+    code == Downloader.IMPORT_FAILED -> "음악 라이브러리에 저장하지 못했습니다"
+    code == Downloader.INTERRUPTED -> "중단된 다운로드입니다. 눌러서 이어받기"
+    code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
+    else -> "네트워크 오류입니다. 다시 시도하세요"
+}
+
+private fun esErrorLabel(code: String?): String = when {
+    code == null -> "Error de descarga"
+    code == Downloader.OFFLINE_PAUSED -> "En pausa por modo sin conexión. Desactívalo para reanudar"
+    code == Downloader.USER_PAUSED -> "En pausa. Toca para reanudar"
+    code == Downloader.WIFI_REQUIRED -> "En pausa (solo Wi-Fi). Conéctate a Wi-Fi para reanudar"
+    code == Downloader.SOURCE_UNAVAILABLE -> "La fuente está desactivada, eliminada o no permite descargas"
+    code == Downloader.LINK_UNAVAILABLE -> "Sin enlace de descarga; prueba otra fuente"
+    code == Downloader.INVALID_AUDIO -> "Archivo de audio no válido"
+    code == Downloader.WRITE_REQUIRED -> "Se requiere permiso de almacenamiento"
+    code == Downloader.DISK_FULL -> "Espacio de almacenamiento insuficiente"
+    code == Downloader.FILE_TOO_LARGE -> "Supera el límite seguro de 200 MB"
+    code == Downloader.DOWNLOAD_TIMEOUT -> "Tiempo de espera agotado"
+    code == Downloader.REDIRECT_BLOCKED -> "Redirección bloqueada por política de seguridad"
+    code == Downloader.LENGTH_MISMATCH -> "Longitud de transferencia incompleta"
+    code == Downloader.IMPORT_FAILED -> "No se pudo guardar en la biblioteca"
+    code == Downloader.INTERRUPTED -> "Interrumpida anteriormente; toca para reanudar"
+    code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
+    else -> "Error de red; vuelve a intentarlo"
+}
+
 private fun enErrorLabel(code: String?): String = when {
     code == null -> "Download failed"
-    code == Downloader.WIFI_REQUIRED -> "Waiting for Wi-Fi"
+    code == Downloader.OFFLINE_PAUSED -> "Paused in offline mode — turn off offline mode to resume"
+    code == Downloader.USER_PAUSED -> "Paused — tap to resume"
+    code == Downloader.WIFI_REQUIRED -> "Paused (Wi-Fi only) — switch to Wi-Fi to resume"
+    code == Downloader.SOURCE_UNAVAILABLE -> "Selected source is disabled, removed, or does not allow downloads"
     code == Downloader.LINK_UNAVAILABLE -> "Download link unavailable — try another source"
     code == Downloader.INVALID_AUDIO -> "Invalid audio file"
     code == Downloader.WRITE_REQUIRED -> "Storage permission required"
@@ -429,7 +533,7 @@ private fun enErrorLabel(code: String?): String = when {
     code == Downloader.REDIRECT_BLOCKED -> "Blocked unsafe redirect"
     code == Downloader.LENGTH_MISMATCH -> "Incomplete transfer length"
     code == Downloader.IMPORT_FAILED -> "Failed to save into music library"
-    code == Downloader.INTERRUPTED -> "Interrupted on app exit — tap to resume"
+    code == Downloader.INTERRUPTED -> "Interrupted earlier — tap to resume"
     code.startsWith(Downloader.HTTP_ERROR_PREFIX) -> "HTTP ${code.removePrefix(Downloader.HTTP_ERROR_PREFIX)}"
     else -> "Network error — please retry"
 }

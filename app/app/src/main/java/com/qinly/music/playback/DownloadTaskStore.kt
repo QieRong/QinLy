@@ -45,7 +45,7 @@ internal data class DownloadTaskRecord(
         actualBitrateKbps = actualBitrateKbps,
         actualQuality = actualQuality,
         container = container,
-        retryable = phase == Downloader.Phase.Failed,
+        retryable = phase == Downloader.Phase.Failed || phase == Downloader.Phase.Paused,
     )
 }
 
@@ -70,22 +70,30 @@ internal object DownloadTaskStore {
         val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
         val parsed = decode(raw)
         return parsed.map { rec ->
-            if (rec.isActive) {
-                val partFile = if (downloadDir != null && !rec.partFileName.isNullOrBlank()) {
-                    File(downloadDir, rec.partFileName)
-                } else null
+            val partFile = if (downloadDir != null && !rec.partFileName.isNullOrBlank()) {
+                File(downloadDir, rec.partFileName)
+            } else null
+            if (rec.isActive || rec.phase == Downloader.Phase.Paused) {
                 val actualWritten = partFile?.takeIf(File::isFile)?.length() ?: rec.writtenBytes
                 val savedEtag = partFile?.let(DownloadTransfer::readSavedEtag) ?: rec.etag
                 val restoredProgress = if (rec.totalBytes > 0L && actualWritten > 0L) {
                     (actualWritten.toFloat() / rec.totalBytes.toFloat()).coerceIn(0f, 0.99f)
                 } else rec.progress
-                rec.copy(
-                    phase = Downloader.Phase.Failed,
-                    progress = restoredProgress,
-                    writtenBytes = actualWritten,
-                    etag = savedEtag,
-                    errorCode = Downloader.INTERRUPTED,
-                )
+                if (rec.phase == Downloader.Phase.Paused) {
+                    rec.copy(
+                        progress = restoredProgress,
+                        writtenBytes = actualWritten,
+                        etag = savedEtag,
+                    )
+                } else {
+                    rec.copy(
+                        phase = Downloader.Phase.Failed,
+                        progress = restoredProgress,
+                        writtenBytes = actualWritten,
+                        etag = savedEtag,
+                        errorCode = Downloader.INTERRUPTED,
+                    )
+                }
             } else {
                 rec
             }
@@ -118,19 +126,23 @@ internal object DownloadTaskStore {
             .mapNotNull { it.partFileName?.takeIf(String::isNotBlank) }
             .toSet()
 
-    /** 裁剪历史记录：全部未完成活跃任务永不截断，剩余配额优先保留最新失败任务，再保留最新已完成记录。 */
+    /** 裁剪历史记录：全部未完成活跃任务永不截断，剩余配额优先保留暂停与最新失败任务，再保留最新已完成记录。 */
     internal fun trimRecords(records: List<DownloadTaskRecord>): List<DownloadTaskRecord> {
         if (records.size <= MAX_RECORDS) return records
         val active = records.filter { it.isActive }.sortedByDescending { it.updatedAtMs }
         val remainAfterActive = (MAX_RECORDS - active.size).coerceAtLeast(0)
-        val failed = records.filter { it.phase == Downloader.Phase.Failed }
+        val paused = records.filter { it.phase == Downloader.Phase.Paused }
             .sortedByDescending { it.updatedAtMs }
             .take(remainAfterActive)
-        val remainAfterFailed = (remainAfterActive - failed.size).coerceAtLeast(0)
+        val remainAfterPaused = (remainAfterActive - paused.size).coerceAtLeast(0)
+        val failed = records.filter { it.phase == Downloader.Phase.Failed }
+            .sortedByDescending { it.updatedAtMs }
+            .take(remainAfterPaused)
+        val remainAfterFailed = (remainAfterPaused - failed.size).coerceAtLeast(0)
         val done = records.filter { it.phase == Downloader.Phase.Done }
             .sortedByDescending { it.updatedAtMs }
             .take(remainAfterFailed)
-        return active + failed + done
+        return active + paused + failed + done
     }
 
     // ---------- 轻量纯 Kotlin 编解码（不依赖 org.json，纯 JVM 零桩依赖） ----------

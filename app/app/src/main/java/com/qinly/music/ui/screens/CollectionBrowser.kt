@@ -433,7 +433,7 @@ internal fun CollectionDetail(
     val downloadableCandidates = remember(tracks, downloads, ownedIds) {
         tracks.filter { song ->
             val phase = downloads[song.id]?.phase
-            song.id !in ownedIds && (phase == null || phase == Downloader.Phase.Failed)
+            song.id !in ownedIds && (phase == null || phase == Downloader.Phase.Failed || phase == Downloader.Phase.Paused)
         }
     }
     val selectableIds = remember(downloadableCandidates) { downloadableCandidates.mapTo(mutableSetOf()) { it.id } }

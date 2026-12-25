@@ -177,7 +177,7 @@ fun SearchScreen(
     val downloadCandidates = remember(resultsReady, results, downloads, availableDownloads, localMatchedIds, checkedFinished) {
         if (!resultsReady) emptyList() else results.filter { track ->
             availableDownloads[track.id] != true && track.id !in localMatchedIds && when (downloads[track.id]?.phase) {
-                null, Downloader.Phase.Failed -> true
+                null, Downloader.Phase.Failed, Downloader.Phase.Paused -> true
                 Downloader.Phase.Done -> track.id in checkedFinished && availableDownloads[track.id] != true
                 else -> false
             }
@@ -218,7 +218,7 @@ fun SearchScreen(
         if (resultsReady) return@LaunchedEffect
         failed = false
         delay(400)
-        val page = OnlineMusicSources.search(activeSource, resultQuery, activeLx = sources.activeLxSource)
+        val page = OnlineMusicSources.search(activeSource, resultQuery, activeLx = sources.activeLxSource, context = context)
         if (query.trim() != resultQuery || sources.selected != activeSource) return@LaunchedEffect
         failed = page == null
         if (page != null) {
@@ -236,7 +236,7 @@ fun SearchScreen(
         }.first { it }
         // 快速甩动只等一个在途页，换词会取消这一轮追加。
         appending = true
-        val page = OnlineMusicSources.search(activeSource, requestQuery, cursor, activeLx = sources.activeLxSource)
+        val page = OnlineMusicSources.search(activeSource, requestQuery, cursor, activeLx = sources.activeLxSource, context = context)
         if (query.trim() != requestQuery || sources.selected != activeSource) return@LaunchedEffect
         appending = false
         if (page == null) {

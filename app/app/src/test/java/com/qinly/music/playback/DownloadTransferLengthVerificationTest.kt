@@ -17,7 +17,7 @@ import java.nio.file.Files
 
 /**
  * 覆盖下载落盘长度校验（Content-Length / Content-Range 一致性、断点续传、提前截断拒绝）
- * 与酷我 `/nf/` 占位直链拦截回落 128kmp3。
+ * 与 `/nf/` 占位直链拦截回落 128kmp3。
  */
 class DownloadTransferLengthVerificationTest {
 

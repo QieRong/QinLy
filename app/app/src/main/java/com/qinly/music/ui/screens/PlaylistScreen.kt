@@ -107,7 +107,8 @@ internal fun PlaylistScreen(
     val selectableTracks = remember(tracks, downloads, ownedIds) {
         tracks.filter { t ->
             val phase = downloads[t.id]?.phase
-            t.source != TrackSource.Local && t.id !in ownedIds && (phase == null || phase == Downloader.Phase.Failed)
+            t.source != TrackSource.Local && t.id !in ownedIds &&
+                (phase == null || phase == Downloader.Phase.Failed || phase == Downloader.Phase.Paused)
         }
     }
     val selectableIds = remember(selectableTracks) { selectableTracks.mapTo(mutableSetOf()) { it.id } }

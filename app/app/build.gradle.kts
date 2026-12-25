@@ -20,8 +20,8 @@ android {
         applicationId = "com.qinly.music"
         minSdk = 24
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.7.0.1"
+        versionCode = 13
+        versionName = "0.7.0.3"
     }
 
     buildFeatures { compose = true }
@@ -55,7 +55,7 @@ android {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.03.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
@@ -65,9 +65,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-common:1.4.1")
-    implementation("androidx.media3:media3-session:1.4.1")
+    implementation("androidx.media3:media3-exoplayer:1.10.2")
+    implementation("androidx.media3:media3-common:1.10.2")
+    implementation("androidx.media3:media3-session:1.10.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")

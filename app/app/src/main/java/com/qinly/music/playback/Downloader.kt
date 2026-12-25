@@ -1,13 +1,6 @@
 package com.qinly.music.playback
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.os.Build
-import android.os.StatFs
 import android.util.Log
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.MusicSourcePrefs
@@ -35,7 +28,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
-import java.net.URL
+import java.net.HttpURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -47,14 +40,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 object Downloader {
 
     private const val TAG = "Downloader"
-    private const val MIN_REQUIRED_FREE_BYTES = 24L * 1024L * 1024L
     internal const val STALE_PART_MAX_AGE_MS = 24L * 60 * 60 * 1000L
-    private const val HIGH_BITRATE_THRESHOLD_BPS = 256_000
-    private const val LOSSLESS_BITRATE_THRESHOLD_BPS = 500_000
-    private const val STANDARD_BITRATE_THRESHOLD_BPS = 96_000
     private const val DOWNLOAD_USER_AGENT = QinlyHttp.DEFAULT_USER_AGENT
 
-    enum class Phase { Queued, Downloading, Tagging, Importing, Done, Failed }
+    enum class Phase { Queued, Downloading, Paused, Tagging, Importing, Done, Failed }
 
     data class State(
         val id: String,
@@ -75,15 +64,8 @@ object Downloader {
         val container: AudioContainer? = null,
     )
 
-    internal fun actualQualityFromBitrate(bitrateBps: Int?): Quality? {
-        if (bitrateBps == null || bitrateBps <= 0) return null
-        return when {
-            bitrateBps >= LOSSLESS_BITRATE_THRESHOLD_BPS -> Quality.LOSSLESS
-            bitrateBps >= HIGH_BITRATE_THRESHOLD_BPS -> Quality.HIGH
-            bitrateBps >= STANDARD_BITRATE_THRESHOLD_BPS -> Quality.NORMAL
-            else -> Quality.LOW
-        }
-    }
+    internal fun actualQualityFromBitrate(bitrateBps: Int?): Quality? =
+        DownloadServiceCoordinator.actualQualityFromBitrate(bitrateBps)
 
     private val _states = MutableStateFlow<Map<String, State>>(emptyMap())
     val states: StateFlow<Map<String, State>> = _states.asStateFlow()
@@ -106,14 +88,28 @@ object Downloader {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(2)
-    private val jobs = mutableMapOf<String, Job>()
+    // 统一在 registry.jobs 锁内管理文件占位、取消标记、连接句柄与退场期挂起重试，避免并发读写同一 .part。
+    private val registry = DownloadActiveRegistry<Pair<Context, PendingRequest>>()
+    private val jobs get() = registry.jobs
     private val lastRequests = mutableMapOf<String, PendingRequest>()
     private val taskMap = linkedMapOf<String, DownloadTaskRecord>()
     private val startupInitialized = AtomicBoolean(false)
     @Volatile private var storeFileRef: File? = null
+    @Volatile private var cacheDirRef: File? = null
     // 批量入队高频变更合并落盘：主线程只发快照不持锁写磁盘，后台单协程串行保证落盘原子性。
     private val persistQueue = Channel<Pair<File, List<DownloadTaskRecord>>>(Channel.CONFLATED)
     private val persistWorkerStarted = AtomicBoolean(false)
+    private val offlineWatcherStarted = AtomicBoolean(false)
+
+    private fun ensureOfflinePolicyWatcher(app: Context) {
+        if (!offlineWatcherStarted.compareAndSet(false, true)) return
+        scope.launch {
+            AppPrefs.offlineOnlyFlow(app).collect { offline ->
+                // 切离线瞬间主动中断全部在途下载连接并保留有效 .part 分片，绝不继续写盘。
+                if (offline) pauseActiveForPolicy(OFFLINE_PAUSED)
+            }
+        }
+    }
 
     /** 应用启动初始化：先恢复落盘下载记录，再清理不受未完成任务保护的 24 小时以上残留 .part。 */
     fun cleanupStalePartsAsync(context: Context) {
@@ -122,6 +118,8 @@ object Downloader {
         val cacheDir = app.cacheDir
         val file = DownloadTaskStore.storeFile(app)
         storeFileRef = file
+        cacheDirRef = cacheDir
+        ensureOfflinePolicyWatcher(app)
         scope.launch {
             val downloadDir = File(cacheDir, "download")
             val restored = DownloadTaskStore.load(file, downloadDir)
@@ -130,7 +128,7 @@ object Downloader {
                     restored.forEach { rec ->
                         if (rec.taskId !in taskMap) {
                             taskMap[rec.taskId] = rec
-                            if (rec.phase == Phase.Failed) {
+                            if (rec.phase == Phase.Failed || rec.phase == Phase.Paused) {
                                 lastRequests[rec.taskId] = rec.retryRequest()
                             }
                             if (rec.taskId !in _states.value) {
@@ -153,32 +151,7 @@ object Downloader {
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = STALE_PART_MAX_AGE_MS,
         protectedPartNames: Set<String> = emptySet(),
-    ): Int {
-        val dir = File(cacheDir, "download")
-        if (!dir.isDirectory) return 0
-        val files = dir.listFiles() ?: return 0
-        var removed = 0
-        for (file in files) {
-            if (!file.isFile) continue
-            val name = file.name
-            val basePartName = when {
-                name.endsWith(".part.tagged") -> name.removeSuffix(".tagged")
-                name.endsWith(".part.etag") -> name.removeSuffix(".etag")
-                name.endsWith(".part") -> name
-                else -> continue
-            }
-            if (basePartName in protectedPartNames) continue
-            val ageMs = nowMs - file.lastModified()
-            if (ageMs < maxAgeMs) continue
-            if (name.endsWith(".part")) {
-                DownloadTransfer.discard(file)
-                if (!file.exists()) removed += 1
-            } else if (file.exists() && file.delete()) {
-                removed += 1
-            }
-        }
-        return removed
-    }
+    ): Int = DownloadServiceCoordinator.cleanupStaleParts(cacheDir, nowMs, maxAgeMs, protectedPartNames)
 
     val downloaded: Set<String> get() = _states.value.filterValues { it.phase == Phase.Done }.keys
 
@@ -198,65 +171,206 @@ object Downloader {
         quality: Quality = DEFAULT_QUALITY,
         allowCrossFallback: Boolean = false,
         targetSourceId: String? = null,
-    ): Boolean = synchronized(jobs) {
-        if (track.source == TrackSource.Local) return@synchronized false
-        val crossValid = downloadFrom.id == track.id ||
-            OnlineMusicSources.sameRecording(track, downloadFrom) ||
-            OnlineMusicSources.pickBestSameTrack(track, listOf(downloadFrom)) != null
-        val canProceed = (downloadFrom.downloadable && crossValid) || allowCrossFallback || targetSourceId != null
-        if (!canProceed) return@synchronized false
-        if (track.id in jobs) return@synchronized false
+    ): Boolean {
+        var startedNow = false
         val app = context.applicationContext
-        if (storeFileRef == null) storeFileRef = DownloadTaskStore.storeFile(app)
-        lastRequests[track.id] = PendingRequest(track, downloadFrom, quality, allowCrossFallback, targetSourceId)
-        val part = downloadPart(app, track, downloadFrom, quality, targetSourceId)
-        val prevRetries = taskMap[track.id]?.retryCount ?: 0
-        val nextRecord = DownloadTaskRecord(
-            taskId = track.id,
-            track = track,
-            downloadFrom = downloadFrom,
-            quality = quality,
-            phase = Phase.Queued,
-            progress = 0f,
-            writtenBytes = part.takeIf(File::isFile)?.length() ?: 0L,
-            etag = DownloadTransfer.readSavedEtag(part),
-            retryCount = if (taskMap[track.id]?.phase == Phase.Failed) prevRetries + 1 else prevRetries,
-            partFileName = part.name,
-            updatedAtMs = System.currentTimeMillis(),
-            allowCrossFallback = allowCrossFallback,
-            targetSourceId = targetSourceId,
-        )
-        taskMap[track.id] = nextRecord
-        _states.update { (it - track.id) + (track.id to nextRecord.toState()) }
-        publishTasksLocked(persist = true)
+        ensureOfflinePolicyWatcher(app)
+        val selSnapshot = MusicSourcePrefs.observe(app).value
+        val accepted = synchronized(jobs) {
+            val canProceed = canEnqueueAuthorizedDownload(
+                track = track,
+                downloadFrom = downloadFrom,
+                sources = selSnapshot,
+                allowCrossFallback = allowCrossFallback,
+                targetSourceId = targetSourceId,
+            )
+            if (!canProceed) return@synchronized false
+            val pendingReq = PendingRequest(track, downloadFrom, quality, allowCrossFallback, targetSourceId)
+            if (registry.isOccupied(track.id)) {
+                // 若旧任务正因服务超时/升前台失败退场，登记挂起重试待其关闭 .part 后自动接续，绝不在主线程 join。
+                return@synchronized registry.scheduleDeferredRetryIfStopping(track.id, app to pendingReq)
+            }
+            if (storeFileRef == null) storeFileRef = DownloadTaskStore.storeFile(app)
+            if (cacheDirRef == null) cacheDirRef = app.cacheDir
+            lastRequests[track.id] = pendingReq
+            val part = downloadPart(app, track, downloadFrom, quality, targetSourceId)
+            val prevRetries = taskMap[track.id]?.retryCount ?: 0
+            val nextRecord = DownloadTaskRecord(
+                taskId = track.id, track = track, downloadFrom = downloadFrom, quality = quality,
+                phase = Phase.Queued, progress = 0f,
+                writtenBytes = part.takeIf(File::isFile)?.length() ?: 0L,
+                etag = DownloadTransfer.readSavedEtag(part),
+                retryCount = if (taskMap[track.id]?.phase == Phase.Failed) prevRetries + 1 else prevRetries,
+                partFileName = part.name, updatedAtMs = System.currentTimeMillis(),
+                allowCrossFallback = allowCrossFallback, targetSourceId = targetSourceId,
+            )
+            taskMap[track.id] = nextRecord
+            _states.update { (it - track.id) + (track.id to nextRecord.toState()) }
+            publishTasksLocked(persist = true)
 
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            runDownload(app, track, downloadFrom, part, quality, allowCrossFallback, targetSourceId)
-        }
-        jobs[track.id] = job
-        job.invokeOnCompletion { cause ->
-            synchronized(jobs) {
-                if (cause is CancellationException) {
-                    DownloadTransfer.discard(part)
-                    _states.update { it - track.id }
-                    taskMap.remove(track.id)
-                    publishTasksLocked(persist = true)
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                runDownload(app, track, downloadFrom, part, quality, allowCrossFallback, targetSourceId)
+            }
+            registry.registerJob(track.id, job)
+            job.invokeOnCompletion { cause ->
+                val deferred = synchronized(jobs) {
+                    val res = registry.onJobFinished(track.id, job, cause is CancellationException)
+                    if (!res.isCurrentJob) return@synchronized null
+                    if (res.discardPart) {
+                        DownloadTransfer.discard(part)
+                        _states.update { it - track.id }
+                        taskMap.remove(track.id)
+                        publishTasksLocked(persist = true)
+                    } else if (res.policyPaused || res.serviceStopped) {
+                        // 旧协程已彻底关闭 .part 句柄，按最终落盘长度刷新断点快照且绝不删分片。
+                        val downloadDir = cacheDirRef?.let { File(it, "download") }
+                        taskMap[track.id]?.let { existing ->
+                            val refreshed = if (res.policyPaused) {
+                                DownloadServiceCoordinator.toPausedRecord(
+                                    existing, downloadDir, existing.errorCode ?: USER_PAUSED,
+                                )
+                            } else {
+                                DownloadServiceCoordinator.toInterruptedRecord(
+                                    existing, downloadDir, existing.errorCode ?: INTERRUPTED,
+                                )
+                            }
+                            taskMap[track.id] = refreshed
+                            _states.update { map ->
+                                val st = map[track.id] ?: refreshed.toState()
+                                map + (track.id to st.copy(phase = refreshed.phase, progress = refreshed.progress, retryable = true))
+                            }
+                            publishTasksLocked(persist = true)
+                        }
+                    }
+                    val curPhase = stateOf(track.id)?.phase
+                    if (curPhase != Phase.Failed && curPhase != Phase.Paused) lastRequests.remove(track.id)
+                    res.deferredRetry
                 }
-                if (stateOf(track.id)?.phase != Phase.Failed) lastRequests.remove(track.id)
-                jobs.remove(track.id)
+                if (deferred != null) {
+                    val (retryCtx, req) = deferred
+                    scope.launch {
+                        enqueue(retryCtx, req.track, req.downloadFrom, req.quality, req.allowCrossFallback, req.targetSourceId)
+                    }
+                }
+            }
+            job.start()
+            startedNow = true
+            true
+        }
+        if (startedNow) {
+            val app = context.applicationContext
+            // 仅本次真正新启任务时在锁外拉起前台服务；若被系统拒绝，立即中止并保留分片与失败反馈。
+            if (!DownloadProgress.show(app)) {
+                onForegroundServiceUnavailable()
             }
         }
-        DownloadProgress.show(app, scope, states)
-        job.start()
+        return accepted
     }
 
-    fun cancel(id: String): Boolean = synchronized(jobs) {
-        val job = jobs[id] ?: return@synchronized false
-        val phase = _states.value[id]?.phase
-        if (!job.isActive || (phase != Phase.Queued && phase != Phase.Downloading)) return@synchronized false
-        // 取消与进入写标签阶段共用同一把锁，连点只受理第一次。
-        job.cancel()
-        true
+    fun pause(id: String, reasonCode: String = USER_PAUSED): Boolean {
+        val downloadDir = cacheDirRef?.let { File(it, "download") }
+        val pair: Pair<Job, HttpURLConnection?> = synchronized(jobs) {
+            val phase = _states.value[id]?.phase
+            if (phase != Phase.Queued && phase != Phase.Downloading) return false
+            val paused = registry.markPolicyPause(id) ?: return false
+            val existing = taskMap[id]
+            val updated = existing?.let { DownloadServiceCoordinator.toPausedRecord(it, downloadDir, reasonCode) }
+            val progress = updated?.progress ?: _states.value[id]?.progress ?: 0f
+            val req = lastRequests[id] ?: existing?.retryRequest()
+            if (req != null) lastRequests[id] = req
+            _states.update { map ->
+                val st = map[id] ?: State(id, Phase.Paused)
+                map + (id to st.copy(phase = Phase.Paused, progress = progress, message = reasonCode, retryable = true))
+            }
+            if (updated != null) {
+                taskMap[id] = updated
+                publishTasksLocked(persist = true)
+            }
+            paused
+        }
+        pair.first.cancel()
+        pair.second?.let { conn ->
+            scope.launch(Dispatchers.IO) { runCatching { conn.disconnect() } }
+        }
+        return true
+    }
+
+    /** 离线或仅 Wi-Fi 策略生效时主动中断全部在途下载，转入可续传 Paused 态并保留有效分片，不弹失败报错。 */
+    internal fun pauseActiveForPolicy(reasonCode: String = OFFLINE_PAUSED): Int {
+        val ids = synchronized(jobs) {
+            jobs.entries.filter { (id, job) ->
+                DownloadServiceCoordinator.shouldInterruptOnServiceStop(_states.value[id]?.phase, job.isActive)
+            }.map { it.key }
+        }
+        return ids.count { pause(it, reasonCode) }
+    }
+
+    fun resume(context: Context, trackId: String): Boolean = retry(context, trackId)
+
+    fun resumeAllPaused(context: Context): Int {
+        val ids = synchronized(jobs) {
+            taskMap.values.filter { it.phase == Phase.Paused }.map { it.taskId }
+        }
+        return ids.count { resume(context, it) }
+    }
+
+    fun cancel(id: String): Boolean {
+        val pair: Pair<Job, HttpURLConnection?> = synchronized(jobs) {
+            val phase = _states.value[id]?.phase
+            if (phase != Phase.Queued && phase != Phase.Downloading) return false
+            // 取消与进入写标签阶段共用同一把锁，连点只受理第一次，并标记仅用户取消才丢弃分片。
+            registry.markUserCancel(id) ?: return false
+        }
+        pair.first.cancel()
+        pair.second?.let { conn ->
+            scope.launch(Dispatchers.IO) { runCatching { conn.disconnect() } }
+        }
+        return true
+    }
+
+    /** Android 15+ dataSync 前台配额超时：迅速中止在途传输并保留可靠分片与任务记录供后续续传。 */
+    internal fun onForegroundServiceTimeout(): Int = interruptActiveForServiceStop(INTERRUPTED)
+
+    /** 系统拒绝启动或提升下载前台服务：立即终止本次活跃下载流程并发出可重试反馈，不遗留后台任务。 */
+    internal fun onForegroundServiceUnavailable(): Int = interruptActiveForServiceStop(INTERRUPTED)
+
+    internal fun interruptActiveForServiceStop(errorCode: String = INTERRUPTED): Int {
+        val failedEvents = mutableListOf<Event.Failed>()
+        val toDisconnect = mutableListOf<HttpURLConnection>()
+        val jobsToCancel = mutableListOf<Job>()
+        val downloadDir = cacheDirRef?.let { File(it, "download") }
+        val interrupted = synchronized(jobs) {
+            val targetIds = jobs.entries.filter { (id, job) ->
+                DownloadServiceCoordinator.shouldInterruptOnServiceStop(_states.value[id]?.phase, job.isActive)
+            }.map { it.key }
+            for (id in targetIds) {
+                val stopped = registry.markServiceStop(id) ?: continue
+                val existing = taskMap[id]
+                val updated = existing?.let { DownloadServiceCoordinator.toInterruptedRecord(it, downloadDir, errorCode) }
+                val progress = updated?.progress ?: _states.value[id]?.progress ?: 0f
+                val req = lastRequests[id] ?: existing?.retryRequest()
+                if (req != null) lastRequests[id] = req
+                _states.update { map ->
+                    val st = map[id] ?: State(id, Phase.Failed)
+                    map + (id to st.copy(phase = Phase.Failed, progress = progress, message = errorCode, retryable = true))
+                }
+                if (updated != null) taskMap[id] = updated
+                if (req != null) failedEvents += Event.Failed(req.track, errorCode, req.downloadFrom, req.quality)
+                // 保留 jobs[id] 占位至旧协程真正结束，同时先标服务停止阻断旧 owner 写进度再取消与断开连接。
+                jobsToCancel += stopped.first
+                stopped.second?.let { toDisconnect += it }
+            }
+            if (jobsToCancel.isNotEmpty()) publishTasksLocked(persist = true)
+            jobsToCancel.size
+        }
+        jobsToCancel.forEach { it.cancel() }
+        if (toDisconnect.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                toDisconnect.forEach { conn -> runCatching { conn.disconnect() } }
+            }
+        }
+        failedEvents.forEach { _events.tryEmit(it) }
+        return interrupted
     }
 
     /** 批量取消所有尚在排队或传输中的下载任务，返回实际取消数量。 */
@@ -267,9 +381,11 @@ object Downloader {
         return ids.count { cancel(it) }
     }
 
-    fun retry(context: Context, trackId: String): Boolean = synchronized(jobs) {
-        val req = lastRequests[trackId] ?: taskMap[trackId]?.retryRequest() ?: return@synchronized false
-        enqueue(context, req.track, req.downloadFrom, req.quality, req.allowCrossFallback, req.targetSourceId)
+    fun retry(context: Context, trackId: String): Boolean {
+        val req = synchronized(jobs) {
+            lastRequests[trackId] ?: taskMap[trackId]?.retryRequest()
+        } ?: return false
+        return enqueue(context, req.track, req.downloadFrom, req.quality, req.allowCrossFallback, req.targetSourceId)
     }
 
     fun retryAllFailed(context: Context): Int {
@@ -294,15 +410,18 @@ object Downloader {
     }
 
     internal fun hasRetryRequest(trackId: String): Boolean = synchronized(jobs) {
-        trackId in lastRequests || taskMap[trackId]?.phase == Phase.Failed
+        trackId in lastRequests || taskMap[trackId]?.phase == Phase.Failed || taskMap[trackId]?.phase == Phase.Paused
     }
 
     fun clearFinished() = synchronized(jobs) {
         _states.update { map ->
-            map.filterValues { it.phase != Phase.Done && it.phase != Phase.Failed }
+            map.filter { (id, st) ->
+                id in jobs || (st.phase != Phase.Done && st.phase != Phase.Failed)
+            }
         }
-        taskMap.entries.removeAll { (_, rec) -> rec.phase == Phase.Done || rec.phase == Phase.Failed }
-        lastRequests.keys.retainAll(jobs.keys)
+        taskMap.entries.removeAll { (id, rec) -> id !in jobs && (rec.phase == Phase.Done || rec.phase == Phase.Failed) }
+        val keepKeys = jobs.keys + taskMap.filterValues { it.phase == Phase.Paused }.keys
+        lastRequests.keys.retainAll(keepKeys)
         publishTasksLocked(persist = true)
         Unit
     }
@@ -317,61 +436,17 @@ object Downloader {
         true
     }
 
-    private fun downloadPart(
-        context: Context,
-        track: Track,
-        downloadFrom: Track,
-        quality: Quality = DEFAULT_QUALITY,
-        targetSourceId: String? = null,
-    ): File = File(File(context.cacheDir, "download"), partFileName(track, downloadFrom, quality, targetSourceId))
+    private fun downloadPart(context: Context, track: Track, downloadFrom: Track, quality: Quality = DEFAULT_QUALITY, targetSourceId: String? = null): File =
+        downloadPartFile(context, track, downloadFrom, quality, targetSourceId)
 
-    private fun wifiNetwork(context: Context): Network? {
-        val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val network = connectivity.activeNetwork ?: return null
-        return network.takeIf {
-            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        }
+    private fun canUseNetwork(context: Context): Boolean = canUseDownloadNetwork(context)
+    private fun hasEnoughDiskSpace(dir: File, expectedBytes: Long = -1L): Boolean = hasEnoughDownloadDiskSpace(dir, expectedBytes)
+    suspend fun availableDownloads(context: Context, tracks: List<Track>): Set<String> = withContext(Dispatchers.IO) {
+        val savedIds = AppPrefs.downloaded(context)
+        tracks.filter { it.id in savedIds && DownloadMediaImporter.hasDownload(context, it) }.mapTo(mutableSetOf()) { it.id }
     }
-
-    private fun canUseNetwork(context: Context): Boolean =
-        !AppPrefs.wifiDownloadsOnly(context) || wifiNetwork(context) != null
-
-    private fun openTransfer(context: Context, url: URL): java.net.URLConnection {
-        if (AppPrefs.offlineOnly(context)) throw IOException(NETWORK_FAILED)
-        if (!AppPrefs.wifiDownloadsOnly(context)) return url.openConnection()
-        val wifi = wifiNetwork(context) ?: throw IOException(WIFI_REQUIRED)
-        // 绑定网络有自己的 DNS；与实际打开连接的 Network 保持一致。
-        if (QinlyHttp.resolveAndValidateHost(url.host, dnsResolver = wifi::getAllByName) != null) {
-            throw IOException(REDIRECT_BLOCKED)
-        }
-        return wifi.openConnection(url)
-    }
-
-    private fun hasEnoughDiskSpace(dir: File, expectedBytes: Long = -1L): Boolean {
-        return try {
-            dir.mkdirs()
-            val stat = StatFs(dir.absolutePath)
-            val needed = if (expectedBytes > 0L) maxOf(expectedBytes * 3L, MIN_REQUIRED_FREE_BYTES) else MIN_REQUIRED_FREE_BYTES
-            stat.availableBytes >= needed
-        } catch (_: Exception) {
-            true
-        }
-    }
-
-    suspend fun availableDownloads(context: Context, tracks: List<Track>): Set<String> =
-        withContext(Dispatchers.IO) {
-            val savedIds = AppPrefs.downloaded(context)
-            tracks.filter { it.id in savedIds && DownloadMediaImporter.hasDownload(context, it) }
-                .mapTo(mutableSetOf()) { it.id }
-        }
-
-    /** 查找在线曲目在本机已下载或本地曲库中的有效 URI，供播放器零流量秒播。 */
-    suspend fun resolveLocalPlayableUri(context: Context, track: Track): String? =
-        DownloadMediaImporter.resolveLocalPlayableUri(context, track)
-
-    internal fun canWriteDownloads(context: Context): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
-            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    suspend fun resolveLocalPlayableUri(context: Context, track: Track): String? = DownloadMediaImporter.resolveLocalPlayableUri(context, track)
+    internal fun canWriteDownloads(context: Context): Boolean = hasDownloadWritePermission(context)
 
     private suspend fun runDownload(
         context: Context,
@@ -383,121 +458,113 @@ object Downloader {
         targetSourceId: String?,
     ) = gate.withPermit {
         val coroutine = currentCoroutineContext()
+        val owner = coroutine[Job]
         val prepared = File(part.path + ".tagged")
+        var currentConn: HttpURLConnection? = null
         try {
             if (track.id in AppPrefs.downloaded(context) && DownloadMediaImporter.hasDownload(context, track)) {
                 synchronized(jobs) {
                     coroutine.ensureActive()
-                    markDoneLocked(track.id, AppPrefs.downloadedUri(context, track.id), null, null, null)
+                    if (isCurrentJobLocked(track.id, owner)) {
+                        markDoneLocked(track.id, AppPrefs.downloadedUri(context, track.id), null, null, null)
+                    }
                 }
                 return@withPermit
             }
             coroutine.ensureActive()
             if (!canWriteDownloads(context)) {
-                fail(track, WRITE_REQUIRED, downloadFrom, quality)
+                fail(track, WRITE_REQUIRED, downloadFrom, quality, owner = owner)
                 return@withPermit
             }
             if (!hasEnoughDiskSpace(File(context.cacheDir, "download"))) {
-                fail(track, DISK_FULL, downloadFrom, quality)
+                fail(track, DISK_FULL, downloadFrom, quality, owner = owner)
                 return@withPermit
             }
-            set(track.id, Phase.Downloading, 0f, persist = true)
-            if (AppPrefs.offlineOnly(context)) {
-                fail(track, NETWORK_FAILED, downloadFrom, quality, allowCrossFallback, targetSourceId)
+            if (!set(track.id, Phase.Downloading, 0f, persist = true, owner = owner)) return@withPermit
+            if (isDownloadOfflineBlocked(context)) {
+                markPaused(track, OFFLINE_PAUSED, downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
                 return@withPermit
             }
-            if (!canUseNetwork(context)) {
-                fail(track, WIFI_REQUIRED, downloadFrom, quality, allowCrossFallback, targetSourceId)
+            if (!isDownloadWifiAllowed(context)) {
+                markPaused(track, WIFI_REQUIRED, downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
                 return@withPermit
             }
-            // 若批量指定了统一音源，在后台信号量内按同录音校验匹配目标音源曲目。
-            val effectiveFrom = if (targetSourceId != null) {
-                val sel = MusicSourcePrefs.observe(context).value
-                val targetCfg = sel.activeSearchSources.firstOrNull { it.id == targetSourceId }
-                val originCfg = OnlineMusicSources.sourceOfTrack(sel, downloadFrom)
-                when {
-                    targetCfg == null -> null
-                    originCfg?.id == targetCfg.id -> downloadFrom
-                    else -> OnlineMusicSources.findSameTrackInSource(targetCfg, track, sel.activeLxSource)
-                }
-            } else {
-                downloadFrom
+            val effectiveFrom = resolveEffectiveDownloadFrom(context, track, downloadFrom, targetSourceId)
+            if (targetSourceId != null && effectiveFrom == null) {
+                fail(track, SOURCE_UNAVAILABLE, downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
+                return@withPermit
             }
             val allowCross = allowCrossFallback && targetSourceId == null
-            var url = if (effectiveFrom != null) {
-                OnlineMusicSources.downloadUrl(
-                    context = context,
-                    track = effectiveFrom,
-                    quality = quality,
-                    allowCrossFallback = allowCross,
-                )
-            } else {
-                null
+            val url = effectiveFrom?.let {
+                OnlineMusicSources.downloadUrl(context, it, quality, allowCrossFallback = allowCross)
             }
             if (url == null) {
-                fail(track, LINK_UNAVAILABLE, effectiveFrom ?: downloadFrom, quality, allowCrossFallback, targetSourceId)
+                val noAuth = !canEnqueueAuthorizedDownload(
+                    track, downloadFrom, MusicSourcePrefs.observe(context).value, allowCrossFallback, targetSourceId,
+                )
+                fail(
+                    track, if (noAuth) SOURCE_UNAVAILABLE else LINK_UNAVAILABLE,
+                    effectiveFrom ?: downloadFrom, quality, allowCrossFallback, targetSourceId, owner,
+                )
                 return@withPermit
             }
             part.parentFile?.mkdirs()
-            logInfo("download start track=${track.id} from=${effectiveFrom?.id} requested=$quality part=${part.name}")
-            var transfer = DownloadTransfer.fetchResult(
-                url = url,
-                part = part,
-                userAgent = DOWNLOAD_USER_AGENT,
-                networkAllowed = { canUseNetwork(context) },
-                onProgress = { progress ->
-                    coroutine.ensureActive()
-                    set(track.id, Phase.Downloading, progress, persist = false)
-                },
-                open = { openTransfer(context, it) },
-            )
-            // 若复用的短时缓存直链恰好过期（403/404/410），失效缓存后即时重取一次再试。
-            if (!transfer.ok && transfer.httpStatus in setOf(403, 404, 410) && effectiveFrom != null) {
-                OnlineMusicSources.invalidateDownloadUrl(effectiveFrom.id)
-                val refreshed = OnlineMusicSources.downloadUrl(
-                    context = context,
-                    track = effectiveFrom,
-                    quality = quality,
-                    allowCrossFallback = allowCross,
-                    bypassCache = true,
-                )
-                if (!refreshed.isNullOrBlank() && refreshed != url) {
-                    url = refreshed
-                    transfer = DownloadTransfer.fetchResult(
-                        url = url,
-                        part = part,
-                        userAgent = DOWNLOAD_USER_AGENT,
-                        networkAllowed = { canUseNetwork(context) },
-                        onProgress = { progress ->
-                            coroutine.ensureActive()
-                            set(track.id, Phase.Downloading, progress, persist = false)
-                        },
-                        open = { openTransfer(context, it) },
-                    )
+            logInfo("download start track=${track.id} from=${effectiveFrom.id} requested=$quality part=${part.name}")
+            val trackConnection: (HttpURLConnection?) -> Unit = { conn ->
+                // 检查任务有效性、移除旧连接与登记新连接在同一锁内原子完成；失权时立即断连并取消自身防漏进 responseCode。
+                val orphan = synchronized(jobs) {
+                    val prev = currentConn
+                    currentConn = conn
+                    registry.updateConnection(track.id, owner, prev, conn)
+                }
+                if (orphan != null) {
+                    runCatching { orphan.disconnect() }
+                    owner?.cancel()
                 }
             }
+            val transfer = fetchDownloadWithSingleRefresh(
+                context = context,
+                initialUrl = url,
+                effectiveFrom = effectiveFrom,
+                part = part,
+                quality = quality,
+                allowCross = allowCross,
+                userAgent = DOWNLOAD_USER_AGENT,
+                onProgress = { progress ->
+                    coroutine.ensureActive()
+                    set(track.id, Phase.Downloading, progress, persist = false, owner = owner)
+                },
+                onConnectionOpened = trackConnection,
+            )
             val lengthMismatch = transfer.contentLength > 0L && part.length() != transfer.contentLength
             if (!transfer.ok || lengthMismatch) {
                 coroutine.ensureActive()
-                updateRecordBytes(track.id, transfer.writtenBytes, transfer.contentLength, transfer.etag)
-                val errCode = mapTransferError(transfer, lengthMismatch, canUseNetwork(context))
-                fail(track, errCode, effectiveFrom ?: downloadFrom, quality, allowCrossFallback, targetSourceId)
+                updateRecordBytes(track.id, transfer.writtenBytes, transfer.contentLength, transfer.etag, owner)
+                val offlineOk = !isDownloadOfflineBlocked(context)
+                val wifiOk = isDownloadWifiAllowed(context)
+                val errCode = DownloadServiceCoordinator.mapTransferError(transfer, lengthMismatch, wifiOk, offlineOk)
+                if (errCode == OFFLINE_PAUSED || errCode == WIFI_REQUIRED) {
+                    markPaused(track, errCode, effectiveFrom ?: downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
+                } else {
+                    fail(track, errCode, effectiveFrom ?: downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
+                }
                 return@withPermit
             }
-            updateRecordBytes(track.id, transfer.writtenBytes, transfer.contentLength, transfer.etag)
+            updateRecordBytes(track.id, transfer.writtenBytes, transfer.contentLength, transfer.etag, owner)
 
             synchronized(jobs) {
                 coroutine.ensureActive()
-                set(track.id, Phase.Tagging, 1f, persist = true)
+                if (!isCurrentJobLocked(track.id, owner)) return@withPermit
+                set(track.id, Phase.Tagging, 1f, persist = true, owner = owner)
             }
             val verified = AudioContainerProbe.verify(part, track.durationMs)
             if (verified == null) {
                 DownloadTransfer.discard(part)
-                fail(track, INVALID_AUDIO, effectiveFrom ?: downloadFrom, quality)
+                fail(track, INVALID_AUDIO, effectiveFrom ?: downloadFrom, quality, owner = owner)
                 return@withPermit
             }
             if (!hasEnoughDiskSpace(File(context.cacheDir, "download"), part.length())) {
-                fail(track, DISK_FULL, effectiveFrom ?: downloadFrom, quality)
+                fail(track, DISK_FULL, effectiveFrom ?: downloadFrom, quality, owner = owner)
                 return@withPermit
             }
             val container = verified.container
@@ -506,135 +573,74 @@ object Downloader {
             val actualBitrateKbps = actualBitrateBps?.let { (it + 500) / 1000 }
             val actualQuality = AudioContainerProbe.resolveActualQuality(container, actualBitrateBps)
             val album = track.album.ifBlank { "未知专辑" }
-            val sourceFile: File = if (container == AudioContainer.MP3 || container == AudioContainer.FLAC) {
-                part.copyTo(prepared, overwrite = true)
-                val lyric = lyricsText(context, track.copy(durationMs = durationMs))
-                val artwork = KuwoSource.fetchArtwork(track)
-                val cover = artwork?.bytes
-                val coverMime = artwork?.mimeType ?: "image/jpeg"
-                val tagged = when (container) {
-                    AudioContainer.MP3 -> Id3Writer.write(prepared, track.title, track.artist, album, lyric, cover, coverMime)
-                    AudioContainer.FLAC -> FlacTagWriter.write(prepared, track.title, track.artist, album, lyric, cover, coverMime)
-                    else -> false
-                }
-                if (tagged && AudioContainerProbe.verify(prepared, durationMs) != null) prepared else part
-            } else {
-                part
-            }
+            val sourceFile: File = prepareTaggedAudioFile(context, part, prepared, track, album, durationMs, container)
 
-            set(track.id, Phase.Importing, 1f, persist = false)
+            if (!set(track.id, Phase.Importing, 1f, persist = false, owner = owner)) return@withPermit
             val imported = DownloadMediaImporter.importToMediaStore(context, sourceFile, track, album, durationMs, container)
             if (imported == null) {
-                fail(track, IMPORT_FAILED, effectiveFrom ?: downloadFrom, quality)
+                fail(track, IMPORT_FAILED, effectiveFrom ?: downloadFrom, quality, owner = owner)
                 return@withPermit
             }
             val (uri, localTrack) = imported
             LocalLibrary.recordInserted(localTrack)
             AppPrefs.markDownloaded(context, track.id, uri.toString())
             DownloadTransfer.discard(part)
-            synchronized(jobs) {
+            val committed = synchronized(jobs) {
+                if (!isCurrentJobLocked(track.id, owner)) return@synchronized false
                 lastRequests.remove(track.id)
                 markDoneLocked(track.id, uri.toString(), container, actualBitrateKbps, actualQuality)
+                true
             }
-            _events.tryEmit(Event.Done(track, importedTrack = localTrack))
+            if (committed) _events.tryEmit(Event.Done(track, importedTrack = localTrack))
         } catch (e: CancellationException) {
             throw e
         } catch (_: SecurityException) {
-            fail(track, if (!canWriteDownloads(context)) WRITE_REQUIRED else IMPORT_FAILED, downloadFrom, quality)
+            fail(track, if (!canWriteDownloads(context)) WRITE_REQUIRED else IMPORT_FAILED, downloadFrom, quality, owner = owner)
         } catch (e: IOException) {
-            fail(track, if (e.message == WIFI_REQUIRED) WIFI_REQUIRED else NETWORK_FAILED, downloadFrom, quality)
+            when (e.message) {
+                OFFLINE_PAUSED -> markPaused(track, OFFLINE_PAUSED, downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
+                WIFI_REQUIRED -> markPaused(track, WIFI_REQUIRED, downloadFrom, quality, allowCrossFallback, targetSourceId, owner)
+                else -> fail(track, NETWORK_FAILED, downloadFrom, quality, owner = owner)
+            }
         } catch (_: Exception) {
-            fail(track, NETWORK_FAILED, downloadFrom, quality)
+            fail(track, NETWORK_FAILED, downloadFrom, quality, owner = owner)
         } finally {
+            currentConn?.let { conn -> synchronized(jobs) { registry.removeConnection(track.id, conn) } }
             prepared.delete()
         }
     }
 
-    internal fun mapTransferError(
-        transfer: DownloadTransfer.TransferResult,
-        lengthMismatch: Boolean,
-        networkAllowed: Boolean,
-    ): String = when {
-        !networkAllowed || transfer.failure == TransferFailure.WifiRequired -> WIFI_REQUIRED
-        transfer.failure == TransferFailure.TooLarge -> FILE_TOO_LARGE
-        transfer.failure == TransferFailure.Timeout -> DOWNLOAD_TIMEOUT
-        transfer.failure == TransferFailure.InvalidRedirect -> REDIRECT_BLOCKED
-        transfer.failure == TransferFailure.HttpError && transfer.httpStatus != null -> "$HTTP_ERROR_PREFIX${transfer.httpStatus}"
-        lengthMismatch || transfer.failure == TransferFailure.LengthMismatch -> LENGTH_MISMATCH
-        else -> NETWORK_FAILED
-    }
+    internal fun mapTransferError(transfer: DownloadTransfer.TransferResult, lengthMismatch: Boolean, networkAllowed: Boolean): String =
+        DownloadServiceCoordinator.mapTransferError(transfer, lengthMismatch, networkAllowed)
 
     internal suspend fun resolveDownloadUrl(
-        track: Track,
-        quality: Quality = DEFAULT_QUALITY,
-        kuwoPrimary: suspend () -> String? = { null },
-        provider: MusicLinkProvider = YinyueSource,
-    ): String? = OnlineMusicSources.resolveDownloadUrl(
-        track = track,
-        quality = quality,
-        kuwoPrimary = kuwoPrimary,
-        fallback = provider,
-    )
+        track: Track, quality: Quality = DEFAULT_QUALITY, kuwoPrimary: suspend () -> String? = { null }, provider: MusicLinkProvider = YinyueSource,
+    ): String? = OnlineMusicSources.resolveDownloadUrl(track, quality, kuwoPrimary = kuwoPrimary, fallback = provider)
 
-    internal suspend fun inspectFile(
-        context: Context,
-        track: Track,
-        quality: Quality = DEFAULT_QUALITY,
-    ): FileDetails? = withContext(Dispatchers.IO) {
-        if (!canUseNetwork(context)) return@withContext null
-        val candidates = if (track.source == TrackSource.Kuwo && (quality == Quality.HIGH || quality == Quality.LOSSLESS)) {
-            listOf(quality, Quality.NORMAL)
-        } else {
-            listOf(quality)
+    internal suspend fun inspectFile(context: Context, track: Track, quality: Quality = DEFAULT_QUALITY): FileDetails? =
+        inspectRemoteDownloadFile(context, track, quality, DOWNLOAD_USER_AGENT)
+
+    private fun logInfo(msg: String) { runCatching { Log.i(TAG, msg) }.onFailure { System.err.println("$TAG: $msg") } }
+    internal fun fileName(track: Track, container: AudioContainer = AudioContainer.MP3): String = taggedFileName(track, container)
+    private fun isCurrentJobLocked(id: String, owner: Job?): Boolean = registry.canOwnerMutate(id, owner)
+
+    private fun set(id: String, phase: Phase, progress: Float, persist: Boolean, owner: Job? = null): Boolean = synchronized(jobs) {
+        // 超时中止或重试替换后，旧任务的晚到进度不得覆写新任务或已终态的失败记录。
+        if (!isCurrentJobLocked(id, owner)) return@synchronized false
+        _states.update { map ->
+            val st = map[id] ?: State(id, phase, progress)
+            map + (id to st.copy(phase = phase, progress = progress, message = null, retryable = false))
         }
-        var lastUrl: String? = null
-        for (candidate in candidates) {
-            val url = OnlineMusicSources.downloadUrl(context, track, candidate) ?: continue
-            if (url == lastUrl) continue
-            lastUrl = url
-            val details = DownloadMediaImporter.probeRemoteFile(url, DOWNLOAD_USER_AGENT) { openTransfer(context, it) }
-                ?: continue
-            return@withContext details
+        taskMap[id]?.let { rec ->
+            taskMap[id] = rec.copy(phase = phase, progress = progress, errorCode = null, updatedAtMs = System.currentTimeMillis())
+            publishTasksLocked(persist = persist)
         }
-        null
+        true
     }
 
-    private fun logInfo(msg: String) {
-        runCatching { Log.i(TAG, msg) }.onFailure { System.err.println("$TAG: $msg") }
-    }
-
-    private suspend fun lyricsText(context: Context, track: Track): String? = try {
-        val l = OnlineLyrics.match(context, track)
-        when {
-            l == null -> null
-            l.timed.isNotEmpty() -> Lyrics.formatTimedLrc(l.timed)
-            l.plain.isNotEmpty() -> l.plain.joinToString("\n")
-            else -> null
-        }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    }
-
-    internal fun fileName(track: Track, container: AudioContainer = AudioContainer.MP3): String =
-        taggedFileName(track, container)
-
-    private fun set(id: String, phase: Phase, progress: Float, persist: Boolean) {
+    private fun updateRecordBytes(id: String, written: Long, total: Long, etag: String?, owner: Job? = null) {
         synchronized(jobs) {
-            _states.update { map ->
-                val st = map[id] ?: State(id, phase, progress)
-                map + (id to st.copy(phase = phase, progress = progress, message = null, retryable = false))
-            }
-            taskMap[id]?.let { rec ->
-                taskMap[id] = rec.copy(phase = phase, progress = progress, errorCode = null, updatedAtMs = System.currentTimeMillis())
-                publishTasksLocked(persist = persist)
-            }
-        }
-    }
-
-    private fun updateRecordBytes(id: String, written: Long, total: Long, etag: String?) {
-        synchronized(jobs) {
+            if (!isCurrentJobLocked(id, owner)) return
             taskMap[id]?.let { rec ->
                 taskMap[id] = rec.copy(
                     writtenBytes = written.coerceAtLeast(0L),
@@ -648,35 +654,49 @@ object Downloader {
     }
 
     private fun markDoneLocked(
-        id: String,
-        uri: String?,
-        container: AudioContainer?,
-        actualBitrateKbps: Int?,
-        actualQuality: Quality?,
+        id: String, uri: String?, container: AudioContainer?, actualBitrateKbps: Int?, actualQuality: Quality?,
     ) {
-        val nextState = State(
-            id = id,
-            phase = Phase.Done,
-            progress = 1f,
-            uri = uri,
-            actualBitrateKbps = actualBitrateKbps,
-            actualQuality = actualQuality,
-            retryable = false,
-            container = container,
-        )
+        val nextState = State(id, Phase.Done, 1f, uri = uri, actualBitrateKbps = actualBitrateKbps, actualQuality = actualQuality, container = container)
         _states.update { it + (id to nextState) }
         taskMap[id]?.let { rec ->
             taskMap[id] = rec.copy(
-                phase = Phase.Done,
-                progress = 1f,
-                targetUri = uri ?: rec.targetUri,
-                container = container ?: rec.container,
-                actualBitrateKbps = actualBitrateKbps ?: rec.actualBitrateKbps,
-                actualQuality = actualQuality ?: rec.actualQuality,
-                errorCode = null,
-                partFileName = null,
+                phase = Phase.Done, progress = 1f, targetUri = uri ?: rec.targetUri,
+                container = container ?: rec.container, actualBitrateKbps = actualBitrateKbps ?: rec.actualBitrateKbps,
+                actualQuality = actualQuality ?: rec.actualQuality, errorCode = null, partFileName = null,
                 updatedAtMs = System.currentTimeMillis(),
             )
+            publishTasksLocked(persist = true)
+        }
+    }
+
+    private fun markPaused(
+        track: Track,
+        reasonCode: String,
+        downloadFrom: Track,
+        quality: Quality,
+        allowCrossFallback: Boolean,
+        targetSourceId: String?,
+        owner: Job?,
+    ) {
+        val downloadDir = cacheDirRef?.let { File(it, "download") }
+        synchronized(jobs) {
+            if (!isCurrentJobLocked(track.id, owner) || jobs[track.id]?.isCancelled == true) return
+            val existing = taskMap[track.id]
+            val request = retryAfterFailure(
+                lastRequests[track.id], existing, PendingRequest(track, downloadFrom, quality, allowCrossFallback, targetSourceId),
+            )
+            lastRequests[track.id] = request
+            val updated = existing?.let { DownloadServiceCoordinator.toPausedRecord(it, downloadDir, reasonCode) }
+                ?: DownloadTaskRecord(
+                    taskId = track.id, track = track, downloadFrom = downloadFrom, quality = quality,
+                    phase = Phase.Paused, errorCode = reasonCode,
+                    allowCrossFallback = request.allowCrossFallback, targetSourceId = request.targetSourceId,
+                )
+            _states.update { map ->
+                val st = map[track.id] ?: State(track.id, Phase.Paused)
+                map + (track.id to st.copy(phase = Phase.Paused, progress = updated.progress, message = reasonCode, retryable = true))
+            }
+            taskMap[track.id] = updated
             publishTasksLocked(persist = true)
         }
     }
@@ -688,9 +708,10 @@ object Downloader {
         quality: Quality = DEFAULT_QUALITY,
         allowCrossFallback: Boolean = false,
         targetSourceId: String? = null,
+        owner: Job? = null,
     ) {
-        synchronized(jobs) {
-            if (jobs[track.id]?.isCancelled == true) return
+        val committed = synchronized(jobs) {
+            if (!isCurrentJobLocked(track.id, owner) || jobs[track.id]?.isCancelled == true) return@synchronized false
             val existing = taskMap[track.id]
             val request = retryAfterFailure(
                 lastRequests[track.id], existing, PendingRequest(track, downloadFrom, quality, allowCrossFallback, targetSourceId),
@@ -701,29 +722,23 @@ object Downloader {
                 map + (track.id to st.copy(phase = Phase.Failed, message = message, retryable = true))
             }
             taskMap[track.id] = (existing ?: DownloadTaskRecord(
-                taskId = track.id,
-                track = track,
-                downloadFrom = downloadFrom,
-                quality = quality,
-                phase = Phase.Failed,
-                allowCrossFallback = request.allowCrossFallback,
-                targetSourceId = request.targetSourceId,
+                taskId = track.id, track = track, downloadFrom = downloadFrom, quality = quality,
+                phase = Phase.Failed, allowCrossFallback = request.allowCrossFallback, targetSourceId = request.targetSourceId,
             )).copy(
-                phase = Phase.Failed,
-                errorCode = message,
-                allowCrossFallback = request.allowCrossFallback,
-                targetSourceId = request.targetSourceId,
+                phase = Phase.Failed, errorCode = message,
+                allowCrossFallback = request.allowCrossFallback, targetSourceId = request.targetSourceId,
                 updatedAtMs = System.currentTimeMillis(),
             )
             publishTasksLocked(persist = true)
+            true
         }
-        _events.tryEmit(Event.Failed(track, message, downloadFrom, quality))
+        if (committed) _events.tryEmit(Event.Failed(track, message, downloadFrom, quality))
     }
 
     private fun publishTasksLocked(persist: Boolean) {
         val ordered = taskMap.values.sortedWith(
             compareBy<DownloadTaskRecord>(
-                { when { it.isActive -> 0; it.phase == Phase.Failed -> 1; else -> 2 } },
+                { when { it.isActive -> 0; it.phase == Phase.Paused -> 1; it.phase == Phase.Failed -> 2; else -> 3 } },
                 { -it.updatedAtMs },
             ),
         )
@@ -740,6 +755,9 @@ object Downloader {
     }
 
     const val WIFI_REQUIRED = "WIFI_REQUIRED"
+    const val OFFLINE_PAUSED = "OFFLINE_PAUSED"
+    const val USER_PAUSED = "USER_PAUSED"
+    const val SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
     const val LINK_UNAVAILABLE = "LINK_UNAVAILABLE"
     const val INVALID_AUDIO = "INVALID_AUDIO"
     const val WRITE_REQUIRED = "WRITE_REQUIRED"

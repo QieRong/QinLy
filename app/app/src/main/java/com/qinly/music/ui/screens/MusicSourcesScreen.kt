@@ -46,12 +46,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qinly.music.data.AppPrefs
+import com.qinly.music.data.MusicFreeSourceOps
+import com.qinly.music.data.MusicFreeStore
 import com.qinly.music.data.MusicSourcePrefs
 import com.qinly.music.data.PresetResolver
 import com.qinly.music.data.ResolverResult
-import com.qinly.music.data.MAX_USER_SOURCES
+import com.qinly.music.data.MAX_ENABLED_SOURCES
 import com.qinly.music.data.SourceOption
-import com.qinly.music.data.sourceOptions
+import com.qinly.music.data.allSourceOptions
+import com.qinly.music.data.enabledSourceCount
+import com.qinly.music.data.isMusicFreePlugin
+import com.qinly.music.data.isOpenExtension
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.downloadCenter
 import com.qinly.music.i18n.resolverError
@@ -64,6 +69,7 @@ import com.qinly.music.i18n.wbUi
 import com.qinly.music.playback.HttpErrorKind
 import com.qinly.music.playback.ImportedMusicSource
 import com.qinly.music.playback.OnlineMusicSources
+import com.qinly.music.playback.OpenCatalogRegistry
 import com.qinly.music.ui.HintTone
 import com.qinly.music.ui.Hints
 import com.qinly.music.ui.adaptive.rememberWindowMetrics
@@ -88,6 +94,7 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
     val metrics = rememberWindowMetrics()
     val fontScale = LocalDensity.current.fontScale
     val sources by remember(context) { MusicSourcePrefs.observe(context) }.collectAsState()
+    val legacyQuotaNotice by MusicSourcePrefs.legacyQuotaNotice.collectAsState()
     val scope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotion()
     val toggle = sourceOptionToggle()
@@ -102,14 +109,23 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
     var link by rememberSaveable { mutableStateOf("") }
     var filterOpen by rememberSaveable { mutableStateOf(false) }
     var filterQuery by rememberSaveable { mutableStateOf("") }
+    var filterMode by rememberSaveable { mutableStateOf(SourceFilterMode.All) }
 
-    val allOptions = sources.sourceOptions
+    val allOptions = sources.allSourceOptions
     val showFilterButton = allOptions.size > SOURCE_FILTER_SHOW_THRESHOLD || filterOpen || filterQuery.isNotEmpty()
-    val displayedOptions = remember(allOptions, filterQuery, s) {
-        filterSourceOptions(allOptions, filterQuery) { s.sourceOptionLabel(it) }
+    val displayedOptions = remember(allOptions, filterQuery, filterMode, s) {
+        filterSourceOptions(allOptions, filterQuery, filterMode) { s.sourceOptionLabel(it) }
     }
-    val userImportedCount = remember(sources) { countUserImportedSources(sources) }
-    val quotaFull = userImportedCount >= MAX_USER_SOURCES
+    val primaryOptions = remember(displayedOptions) {
+        displayedOptions.filterNot { it.config?.isOpenExtension == true || it.plugin != null }
+    }
+    val openOptions = remember(displayedOptions) {
+        displayedOptions.filter { it.config?.isOpenExtension == true }
+    }
+    val pluginOptions = remember(displayedOptions) {
+        displayedOptions.filter { it.plugin != null }
+    }
+    val enabledCount = remember(sources) { sources.enabledSourceCount }
     val available = !importing && !refreshing && testingKey == null && sources.loadingResolverId == null
     val compactHeight = metrics.isPhoneLandscape
 
@@ -139,6 +155,8 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                 formatSourceVersion(result.entry.version)?.let { append(" ($it)") }
                 if (!result.initialized) append(" · " + sm.lxOfflineInit)
             } to false
+            is MusicSourcePrefs.ImportResult.CollectionImported ->
+                ex.collectionImported(result.summary.imported, result.summary.updated, result.summary.skippedDuplicate) to false
             is MusicSourcePrefs.ImportResult.Script -> s.lxInspected to false
             MusicSourcePrefs.ImportResult.Imported -> s.sourceImported to false
             MusicSourcePrefs.ImportResult.Updated -> s.sourceUpdated to false
@@ -187,8 +205,30 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
         }
         val label = s.sourceOptionLabel(option)
         val resolver = option.resolver
+        val plugin = option.plugin
         val config = option.config
         when {
+            plugin != null -> {
+                testingKey = option.key
+                Hints.show("${dc.testingConnection} · $label")
+                scope.launch {
+                    try {
+                        if (MusicFreeStore.readScript(context, plugin.id) == null) {
+                            val prep = MusicFreeSourceOps.prepareAndEnablePlugin(context, plugin, activate = false)
+                            if (prep != ResolverResult.Ready) {
+                                s.resolverError(prep)?.let { Hints.show(it, tone = HintTone.Error) }
+                                return@launch
+                            }
+                        }
+                        val res = OnlineMusicSources.testMusicFreePlugin(context, plugin)
+                        val msg = if (res.ok) dc.testSearchSuccess(res.parsedTrackCount, res.elapsedMs)
+                        else dc.testFailed(res.errorKind?.name ?: "Schema")
+                        Hints.show("$label · $msg", tone = if (res.ok) HintTone.Info else HintTone.Error)
+                    } finally {
+                        testingKey = null
+                    }
+                }
+            }
             resolver != null -> {
                 testingKey = option.key
                 Hints.show("${dc.testingConnection} · $label")
@@ -219,14 +259,20 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                 Hints.show("${dc.testingConnection} · $label")
                 scope.launch {
                     try {
-                        val res = ImportedMusicSource.testConnection(config)
-                        val msg = if (res.ok) {
-                            dc.testSuccess(res.elapsedMs)
+                        val res = if (config.isOpenExtension) {
+                            OpenCatalogRegistry.testConnection(config)
                         } else {
+                            ImportedMusicSource.testConnection(config)
+                        }
+                        val msg = if (res.ok) {
+                            if (res.searchable) dc.testSearchSuccess(res.parsedTrackCount, res.elapsedMs)
+                            else dc.testSuccess(res.elapsedMs)
+                        } else {
+                            // 解析失败（即使 HTTP 200）优先展示 Schema 校验失败，不再被 HTTP 200 遮盖。
                             val reason = when {
-                                res.statusCode != null -> "HTTP ${res.statusCode}"
-                                res.errorKind == HttpErrorKind.Timeout -> "Timeout"
                                 res.errorKind == HttpErrorKind.ParseError -> "Schema"
+                                res.errorKind == HttpErrorKind.Timeout -> "Timeout"
+                                res.statusCode != null -> "HTTP ${res.statusCode}"
                                 else -> res.errorKind?.name ?: "Network"
                             }
                             dc.testFailed(reason)
@@ -351,15 +397,6 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                             palette = palette,
                             modifier = Modifier.widthIn(min = 196.dp),
                         ) {
-                            if (quotaFull) {
-                                Text(
-                                    text = s.musicSourcesFull,
-                                    style = AppTypography.bodySmall,
-                                    color = palette.onBackgroundMuted,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                )
-                                Hairline(palette, Modifier.padding(horizontal = 12.dp))
-                            }
                             DropdownMenuItem(
                                 modifier = Modifier.heightIn(min = 48.dp),
                                 text = { Text(s.importMusicSourceLink, color = palette.onBackground) },
@@ -386,6 +423,34 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
             }
         }
 
+        item(key = "quota_filter_bar") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                SourceQuotaAndFilterBar(
+                    enabledCount = enabledCount,
+                    maxEnabled = MAX_ENABLED_SOURCES,
+                    filterMode = filterMode,
+                    palette = palette,
+                    onFilterChange = { filterMode = it },
+                    modifier = Modifier.widthIn(max = maxContentWidth),
+                )
+            }
+        }
+
+        legacyQuotaNotice?.let { notice ->
+            item(key = "legacy_quota_notice") {
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                    SourceEmptyCard(
+                        title = ex.legacyQuotaAdjusted(notice.disabledExcessKeys.size),
+                        hint = null,
+                        actionLabel = s.close,
+                        palette = palette,
+                        onAction = { MusicSourcePrefs.dismissLegacyQuotaNotice() },
+                        modifier = Modifier.widthIn(max = maxContentWidth),
+                    )
+                }
+            }
+        }
+
         if (filterOpen) {
             item(key = "filter_bar") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -401,42 +466,152 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
         }
 
         if (displayedOptions.isNotEmpty()) {
-            item(key = "unified_sources_card") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    SourceGroupCard(
-                        palette = palette,
-                        modifier = Modifier.widthIn(max = maxContentWidth),
-                    ) {
-                        displayedOptions.forEachIndexed { idx, option ->
-                            key(option.key) {
-                                val label = s.sourceOptionLabel(option)
-                                val isLoading = option.resolver?.id?.let { it == sources.loadingResolverId } == true
-                                val isTesting = testingKey == option.key
-                                SourceOptionRow(
-                                    optionKey = option.key,
-                                    label = label,
-                                    enabled = option.enabled,
-                                    loading = isLoading,
-                                    testing = isTesting,
-                                    actionsAvailable = available,
-                                    canTest = canTestSourceOption(option),
-                                    hasDetails = hasSourceDetails(option),
-                                    compactHeight = compactHeight,
-                                    palette = palette,
-                                    onToggle = { on -> toggle(option, on) },
-                                    onTest = { runConnectionTest(option) },
-                                    onDetails = { detailOptionKey = option.key },
-                                    onRemove = { removingOptionKey = option.key },
-                                )
-                                if (idx < displayedOptions.lastIndex) {
-                                    Hairline(palette, Modifier.padding(horizontal = 16.dp))
+            if (primaryOptions.isNotEmpty()) {
+                item(key = "unified_sources_card") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        SourceGroupCard(
+                            palette = palette,
+                            modifier = Modifier.widthIn(max = maxContentWidth),
+                        ) {
+                            primaryOptions.forEachIndexed { idx, option ->
+                                key(option.key) {
+                                    val label = s.sourceOptionLabel(option)
+                                    val isLoading = option.resolver?.id?.let { it == sources.loadingResolverId } == true
+                                    val isTesting = testingKey == option.key
+                                    SourceOptionRow(
+                                        optionKey = option.key,
+                                        label = label,
+                                        enabled = option.enabled,
+                                        loading = isLoading,
+                                        testing = isTesting,
+                                        actionsAvailable = available,
+                                        canTest = canTestSourceOption(option),
+                                        hasDetails = hasSourceDetails(option),
+                                        compactHeight = compactHeight,
+                                        palette = palette,
+                                        onToggle = { on -> toggle(option, on) },
+                                        onTest = { runConnectionTest(option) },
+                                        onDetails = { detailOptionKey = option.key },
+                                        onRemove = { removingOptionKey = option.key },
+                                    )
+                                    if (idx < primaryOptions.lastIndex) {
+                                        Hairline(palette, Modifier.padding(horizontal = 16.dp))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if (filterQuery.isNotBlank()) {
+            if (openOptions.isNotEmpty()) {
+                item(key = "open_extensions_heading") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = ex.openExtensionsHeading,
+                            style = AppTypography.bodySmall,
+                            color = palette.onBackgroundMuted,
+                            modifier = Modifier
+                                .widthIn(max = maxContentWidth)
+                                .fillMaxWidth()
+                                .padding(
+                                    start = 24.dp,
+                                    end = 24.dp,
+                                    top = if (primaryOptions.isNotEmpty()) (if (compactHeight) 14.dp else 20.dp) else 4.dp,
+                                    bottom = 8.dp,
+                                ),
+                        )
+                    }
+                }
+                item(key = "open_extensions_card") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        SourceGroupCard(
+                            palette = palette,
+                            modifier = Modifier.widthIn(max = maxContentWidth),
+                        ) {
+                            openOptions.forEachIndexed { idx, option ->
+                                key(option.key) {
+                                    val label = s.sourceOptionLabel(option)
+                                    val isTesting = testingKey == option.key
+                                    SourceOptionRow(
+                                        optionKey = option.key,
+                                        label = label,
+                                        enabled = option.enabled,
+                                        loading = false,
+                                        testing = isTesting,
+                                        actionsAvailable = available,
+                                        canTest = canTestSourceOption(option),
+                                        hasDetails = hasSourceDetails(option),
+                                        compactHeight = compactHeight,
+                                        palette = palette,
+                                        onToggle = { on -> toggle(option, on) },
+                                        onTest = { runConnectionTest(option) },
+                                        onDetails = { detailOptionKey = option.key },
+                                        onRemove = { removingOptionKey = option.key },
+                                    )
+                                    if (idx < openOptions.lastIndex) {
+                                        Hairline(palette, Modifier.padding(horizontal = 16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pluginOptions.isNotEmpty()) {
+                item(key = "plugin_extensions_heading") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = ex.pluginExtensionsHeading,
+                            style = AppTypography.bodySmall,
+                            color = palette.onBackgroundMuted,
+                            modifier = Modifier
+                                .widthIn(max = maxContentWidth)
+                                .fillMaxWidth()
+                                .padding(
+                                    start = 24.dp,
+                                    end = 24.dp,
+                                    top = if (primaryOptions.isNotEmpty() || openOptions.isNotEmpty()) {
+                                        if (compactHeight) 14.dp else 20.dp
+                                    } else 4.dp,
+                                    bottom = 8.dp,
+                                ),
+                        )
+                    }
+                }
+                item(key = "plugin_extensions_card") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        SourceGroupCard(
+                            palette = palette,
+                            modifier = Modifier.widthIn(max = maxContentWidth),
+                        ) {
+                            pluginOptions.forEachIndexed { idx, option ->
+                                key(option.key) {
+                                    SourceOptionRow(
+                                        optionKey = option.key,
+                                        label = s.sourceOptionLabel(option),
+                                        enabled = option.enabled,
+                                        loading = sources.loadingResolverId == option.key,
+                                        testing = testingKey == option.key,
+                                        actionsAvailable = available,
+                                        canTest = canTestSourceOption(option),
+                                        hasDetails = hasSourceDetails(option),
+                                        compactHeight = compactHeight,
+                                        palette = palette,
+                                        onToggle = { on -> toggle(option, on) },
+                                        onTest = { runConnectionTest(option) },
+                                        onDetails = { detailOptionKey = option.key },
+                                        onRemove = { removingOptionKey = option.key },
+                                    )
+                                    if (idx < pluginOptions.lastIndex) {
+                                        Hairline(palette, Modifier.padding(horizontal = 16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (filterQuery.isNotBlank() || filterMode != SourceFilterMode.All) {
             item(key = "filter_empty") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     SourceEmptyCard(
@@ -444,7 +619,10 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                         hint = null,
                         actionLabel = s.clearSearch,
                         palette = palette,
-                        onAction = { filterQuery = "" },
+                        onAction = {
+                            filterQuery = ""
+                            filterMode = SourceFilterMode.All
+                        },
                         modifier = Modifier.widthIn(max = maxContentWidth),
                     )
                 }
@@ -510,7 +688,6 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
         MusicSourceLinkDialog(
             link = link,
             placeholder = sm.linkPlaceholder,
-            quotaFull = quotaFull,
             onLinkChange = { link = it },
             palette = palette,
             onDismiss = { linkDialogOpen = false },
@@ -529,6 +706,7 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                         val result = MusicSourcePrefs.importLink(context, submittedLink)
                         showImportToast(result)
                         if (result is MusicSourcePrefs.ImportResult.LxImported ||
+                            result is MusicSourcePrefs.ImportResult.CollectionImported ||
                             result == MusicSourcePrefs.ImportResult.Imported ||
                             result == MusicSourcePrefs.ImportResult.Updated
                         ) {
@@ -563,10 +741,13 @@ internal fun MusicSourcesScreen(palette: Palette, onBack: () -> Unit) {
                 onConfirm = {
                     removingOptionKey = null
                     val resolver = option.resolver
+                    val plugin = option.plugin
                     val config = option.config
                     when {
+                        plugin != null -> MusicSourcePrefs.removeMusicFreePlugin(context, plugin.id)
                         resolver != null -> MusicSourcePrefs.removeLxSource(context, resolver.id)
-                        config != null && config.isBuiltin -> MusicSourcePrefs.deleteBuiltin(context, config.id)
+                        config != null && (config.isBuiltin || config.isOpenExtension) ->
+                            MusicSourcePrefs.deleteBuiltin(context, config.id)
                         config != null -> MusicSourcePrefs.remove(context, config.id)
                     }
                 },

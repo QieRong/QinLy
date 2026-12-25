@@ -86,17 +86,24 @@ internal object BackupJson {
     }
 
     fun parseObject(text: String): Map<String, Any?>? {
+        @Suppress("UNCHECKED_CAST")
+        return parseValue(text) as? Map<String, Any?>
+    }
+
+    fun parseArray(text: String): List<Any?>? {
+        @Suppress("UNCHECKED_CAST")
+        return parseValue(text) as? List<Any?>
+    }
+
+    private fun parseValue(text: String): Any? {
         val parser = Parser(text)
-        val parsed = try {
+        return try {
             val v = parser.readValue()
             parser.skipWs()
-            if (parser.pos != text.length) return null
-            v
+            if (parser.pos != text.length) null else v
         } catch (_: Exception) {
-            return null
+            null
         }
-        @Suppress("UNCHECKED_CAST")
-        return parsed as? Map<String, Any?>
     }
 
     private class Parser(private val s: String) {

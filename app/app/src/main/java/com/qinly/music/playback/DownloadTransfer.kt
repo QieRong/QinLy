@@ -1,5 +1,6 @@
 package com.qinly.music.playback
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -13,6 +14,7 @@ import java.net.URLConnection
 
 internal enum class TransferFailure {
     None,
+    OfflinePaused,
     WifiRequired,
     HttpError,
     Timeout,
@@ -83,6 +85,7 @@ internal object DownloadTransfer {
         part: File,
         userAgent: String = QinlyHttp.DEFAULT_USER_AGENT,
         networkAllowed: () -> Boolean = { true },
+        offlineAllowed: () -> Boolean = { true },
         onProgress: (Float) -> Unit = {},
         allowResume: Boolean = true,
         open: (URL) -> URLConnection = defaultOpenConnection,
@@ -93,12 +96,22 @@ internal object DownloadTransfer {
         allowPrivateHosts: Boolean = false,
         dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
         clockMs: () -> Long = System::currentTimeMillis,
+        onConnectionOpened: ((HttpURLConnection?) -> Unit)? = null,
     ): TransferResult {
         val coroutine = currentCoroutineContext()
         val startMs = clockMs()
         val existing = part.length()
         val partial = if (allowResume) readPartial(part, existing) else null
-        if (!networkAllowed()) return TransferResult(ok = false, failure = TransferFailure.WifiRequired)
+        if (!offlineAllowed()) {
+            return TransferResult(
+                ok = false, writtenBytes = existing, failure = TransferFailure.OfflinePaused, etag = partial?.etag,
+            )
+        }
+        if (!networkAllowed()) {
+            return TransferResult(
+                ok = false, writtenBytes = existing, failure = TransferFailure.WifiRequired, etag = partial?.etag,
+            )
+        }
 
         var currentUrl = url
         var request: HttpURLConnection? = null
@@ -116,7 +129,16 @@ internal object DownloadTransfer {
             if (urlError != null) {
                 return TransferResult(ok = false, failure = TransferFailure.InvalidRedirect, writtenBytes = part.length())
             }
-            if (!networkAllowed()) return TransferResult(ok = false, failure = TransferFailure.WifiRequired)
+            if (!offlineAllowed()) {
+                return TransferResult(
+                    ok = false, writtenBytes = part.length(), failure = TransferFailure.OfflinePaused, etag = partial?.etag,
+                )
+            }
+            if (!networkAllowed()) {
+                return TransferResult(
+                    ok = false, writtenBytes = part.length(), failure = TransferFailure.WifiRequired, etag = partial?.etag,
+                )
+            }
             val parsed = URL(currentUrl)
             val dnsErr = QinlyHttp.resolveAndValidateHost(
                 host = parsed.host,
@@ -134,6 +156,9 @@ internal object DownloadTransfer {
                     instanceFollowRedirects = false
                     setRequestProperty("User-Agent", userAgent)
                     setRequestProperty("Accept-Encoding", "identity")
+                    OpenCatalogRegistry.streamHeadersFor(currentUrl).forEach { (name, value) ->
+                        setRequestProperty(name, value)
+                    }
                     if (partial != null) {
                         setRequestProperty("Range", "bytes=$existing-")
                         setRequestProperty("If-Range", partial.etag)
@@ -142,17 +167,31 @@ internal object DownloadTransfer {
             } catch (_: IOException) {
                 return TransferResult(ok = false, failure = TransferFailure.Network, writtenBytes = part.length())
             }
+            onConnectionOpened?.invoke(conn)
+            // 若取消发生在建连/注册窗口内，必须在进入阻塞 responseCode 前立即释放连接并退出。
+            try {
+                coroutine.ensureActive()
+            } catch (e: CancellationException) {
+                onConnectionOpened?.invoke(null)
+                conn.disconnect()
+                throw e
+            }
             val code = try {
                 conn.responseCode
             } catch (_: SocketTimeoutException) {
+                onConnectionOpened?.invoke(null)
                 conn.disconnect()
+                coroutine.ensureActive()
                 return TransferResult(ok = false, failure = TransferFailure.Timeout, writtenBytes = part.length())
             } catch (_: IOException) {
+                onConnectionOpened?.invoke(null)
                 conn.disconnect()
+                coroutine.ensureActive()
                 return TransferResult(ok = false, failure = TransferFailure.Network, writtenBytes = part.length())
             }
             if (code in 300..399) {
                 val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                onConnectionOpened?.invoke(null)
                 conn.disconnect()
                 if (location.isEmpty() || hop >= maxRedirects) {
                     return TransferResult(
@@ -184,7 +223,16 @@ internal object DownloadTransfer {
         var append = false
         var savedEtag: String? = partial?.etag
         try {
-            if (!networkAllowed()) return TransferResult(ok = false, failure = TransferFailure.WifiRequired)
+            if (!offlineAllowed()) {
+                return TransferResult(
+                    ok = false, writtenBytes = part.length(), failure = TransferFailure.OfflinePaused, etag = savedEtag,
+                )
+            }
+            if (!networkAllowed()) {
+                return TransferResult(
+                    ok = false, writtenBytes = part.length(), failure = TransferFailure.WifiRequired, etag = savedEtag,
+                )
+            }
             if (!conn.contentEncoding.isNullOrEmpty() &&
                 !conn.contentEncoding.equals("identity", ignoreCase = true)
             ) return TransferResult(ok = false, failure = TransferFailure.Network, httpStatus = status)
@@ -221,12 +269,14 @@ internal object DownloadTransfer {
                 end != null && end in existing until partial.size &&
                 (responseLength < 0L || responseLength == rangeChunkLength)
             if ((status == 416 || status == HttpURLConnection.HTTP_PARTIAL && !append) && partial != null) {
+                onConnectionOpened?.invoke(null)
                 conn.disconnect()
                 return fetchResult(
                     url = currentUrl,
                     part = part,
                     userAgent = userAgent,
                     networkAllowed = networkAllowed,
+                    offlineAllowed = offlineAllowed,
                     onProgress = onProgress,
                     allowResume = false,
                     open = open,
@@ -235,6 +285,7 @@ internal object DownloadTransfer {
                     allowPrivateHosts = allowPrivateHosts,
                     dnsResolver = dnsResolver,
                     clockMs = clockMs,
+                    onConnectionOpened = onConnectionOpened,
                 )
             }
             if (status != HttpURLConnection.HTTP_OK && !append) {
@@ -255,7 +306,18 @@ internal object DownloadTransfer {
                 return TransferResult(ok = false, contentLength = total, failure = TransferFailure.TooLarge, httpStatus = status)
             }
             coroutine.ensureActive()
-            if (!networkAllowed()) return TransferResult(ok = false, contentLength = total, failure = TransferFailure.WifiRequired)
+            if (!offlineAllowed()) {
+                return TransferResult(
+                    ok = false, contentLength = total, writtenBytes = part.length(),
+                    failure = TransferFailure.OfflinePaused, httpStatus = status, etag = savedEtag,
+                )
+            }
+            if (!networkAllowed()) {
+                return TransferResult(
+                    ok = false, contentLength = total, writtenBytes = part.length(),
+                    failure = TransferFailure.WifiRequired, httpStatus = status, etag = savedEtag,
+                )
+            }
             if (!append) {
                 discard(part)
                 if (etag != null && total > 0) metadata(part).writeText("$etag\n$total")
@@ -283,6 +345,34 @@ internal object DownloadTransfer {
                             break
                         }
                         val count = input.read(buffer)
+                        // 读阻塞返回后、写入 .part 前即时校验协程与离线/仅 Wi-Fi 策略，绝不再落盘新字节且保留已写分片。
+                        coroutine.ensureActive()
+                        if (!offlineAllowed()) {
+                            output.flush()
+                            earlyFailure = TransferResult(
+                                ok = false,
+                                contentLength = total,
+                                writtenBytes = received,
+                                resumed = append,
+                                failure = TransferFailure.OfflinePaused,
+                                httpStatus = status,
+                                etag = savedEtag,
+                            )
+                            break
+                        }
+                        if (!networkAllowed()) {
+                            output.flush()
+                            earlyFailure = TransferResult(
+                                ok = false,
+                                contentLength = total,
+                                writtenBytes = received,
+                                resumed = append,
+                                failure = TransferFailure.WifiRequired,
+                                httpStatus = status,
+                                etag = savedEtag,
+                            )
+                            break
+                        }
                         if (count < 0) break
                         if (received + count > maxBytes) {
                             output.flush()
@@ -318,6 +408,7 @@ internal object DownloadTransfer {
                             if (total > 0) onProgress((received.toFloat() / total).coerceIn(0f, 1f))
                             lastUpdate = now
                         }
+                        coroutine.ensureActive()
                         output.write(buffer, 0, count)
                         received += count
                     }
@@ -346,6 +437,7 @@ internal object DownloadTransfer {
                 etag = savedEtag,
             )
         } catch (_: SocketTimeoutException) {
+            coroutine.ensureActive()
             return TransferResult(
                 ok = false,
                 contentLength = total,
@@ -356,16 +448,23 @@ internal object DownloadTransfer {
                 etag = savedEtag,
             )
         } catch (_: IOException) {
+            coroutine.ensureActive()
+            val failure = when {
+                !offlineAllowed() -> TransferFailure.OfflinePaused
+                !networkAllowed() -> TransferFailure.WifiRequired
+                else -> TransferFailure.Network
+            }
             return TransferResult(
                 ok = false,
                 contentLength = total,
                 writtenBytes = part.length(),
                 resumed = append,
-                failure = TransferFailure.Network,
+                failure = failure,
                 httpStatus = status,
                 etag = savedEtag,
             )
         } finally {
+            onConnectionOpened?.invoke(null)
             conn.disconnect()
         }
     }
@@ -373,12 +472,14 @@ internal object DownloadTransfer {
     private fun metadata(part: File) = File(part.path + ".etag")
 
     private fun readPartial(part: File, length: Long): Partial? {
-        if (length <= 0) return null
+        if (length <= 0L) return null
         val file = metadata(part)
         if (!file.isFile) return null
-        val lines = file.readLines()
-        val size = lines.getOrNull(1)?.toLongOrNull() ?: return null
-        val tag = lines.first()
+        val lines = runCatching { file.readLines() }.getOrNull() ?: return null
+        val tag = lines.firstOrNull()?.trim() ?: return null
+        // 严格只接受带双引号的强 ETag（拒绝弱 ETag W/"..." 或空引号），无可靠依据绝不拼接旧分片。
+        if (tag.length < 3 || !tag.startsWith('"') || !tag.endsWith('"')) return null
+        val size = lines.getOrNull(1)?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: return null
         return Partial(tag, size).takeIf { length <= size }
     }
 }

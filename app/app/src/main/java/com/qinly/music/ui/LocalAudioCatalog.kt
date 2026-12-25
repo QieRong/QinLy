@@ -30,6 +30,7 @@ import com.qinly.music.data.Track
 import com.qinly.music.playback.CatalogScanDebouncer
 import com.qinly.music.playback.Downloader
 import com.qinly.music.playback.LocalLibrary
+import com.qinly.music.playback.PlaybackController
 
 internal data class AudioCatalog(
     val canRead: Boolean = false,
@@ -68,6 +69,7 @@ internal fun rememberAudioCatalog(): AudioCatalog {
                 } else {
                     null
                 }
+                tracks?.let(PlaybackController::syncLocalMetadata)
                 lastScanCompletedAt = SystemClock.elapsedRealtime()
             } catch (_: SecurityException) {
                 canRead = false

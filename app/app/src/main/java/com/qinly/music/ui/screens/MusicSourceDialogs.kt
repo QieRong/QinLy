@@ -40,8 +40,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.qinly.music.data.PresetMusicFreePlugin
 import com.qinly.music.data.PresetResolver
 import com.qinly.music.data.SourceOption
+import com.qinly.music.data.isMusicFreePlugin
+import com.qinly.music.data.isOpenExtension
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.sourceManage
 import com.qinly.music.i18n.sourceManagerExtras
@@ -59,16 +62,26 @@ internal fun SourceDetailDialog(
     val ex = s.sourceManagerExtras
     val resolver = option.resolver
     val config = option.config
+    val plugin = option.plugin
     val isPreset = resolver != null && PresetResolver.find(resolver.id) != null
+    val isPresetPlugin = plugin != null && PresetMusicFreePlugin.find(plugin.id) != null
     val rows = buildList {
-        resolver?.version?.let(::formatSourceVersion)?.let { add(ex.versionLabel to it) }
-        resolver?.author?.trim()?.takeIf(String::isNotEmpty)?.let { add(ex.authorLabel to it) }
+        (resolver?.version ?: plugin?.version)?.let(::formatSourceVersion)?.let { add(ex.versionLabel to it) }
+        (resolver?.author ?: plugin?.author)?.trim()?.takeIf(String::isNotEmpty)?.let { add(ex.authorLabel to it) }
         val host = when {
-            config != null && !config.isBuiltin -> config.displayHost.takeIf(String::isNotBlank)
+            plugin != null && !isPresetPlugin -> plugin.displayHost.takeIf(String::isNotBlank)
+            config != null && !config.isBuiltin && !config.isOpenExtension && !config.isMusicFreePlugin ->
+                config.displayHost.takeIf(String::isNotBlank)
             resolver != null && !isPreset -> extractDisplayHost(resolver.sourceUrl) ?: extractDisplayHost(resolver.homepage)
             else -> null
         }
         host?.let { add(ex.hostLabel to it) }
+        if (config?.isOpenExtension == true) {
+            add(ex.descriptionLabel to ex.openExtensionDetail)
+        }
+        if (plugin != null) {
+            add(ex.descriptionLabel to ex.pluginExtensionDetail)
+        }
         resolver?.description?.trim()?.takeIf(String::isNotEmpty)?.let { add(ex.descriptionLabel to it) }
     }
 
@@ -146,7 +159,6 @@ internal fun SourceDetailDialog(
 internal fun MusicSourceLinkDialog(
     link: String,
     placeholder: String,
-    quotaFull: Boolean,
     onLinkChange: (String) -> Unit,
     palette: Palette,
     onDismiss: () -> Unit,
@@ -199,15 +211,6 @@ internal fun MusicSourceLinkDialog(
                                 color = palette.onBackgroundMuted,
                             )
                         },
-                        supportingText = if (quotaFull) {
-                            {
-                                Text(
-                                    text = s.musicSourcesFull,
-                                    style = AppTypography.bodySmall,
-                                    color = palette.onBackgroundMuted,
-                                )
-                            }
-                        } else null,
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = palette.accent,
@@ -245,7 +248,9 @@ internal fun SourceRemoveDialog(
     val s = LocalStrings.current
     val sm = s.sourceManage
     val restorable = option.config?.isBuiltin == true ||
-        option.resolver?.let { PresetResolver.find(it.id) != null } == true
+        option.config?.isOpenExtension == true ||
+        option.resolver?.let { PresetResolver.find(it.id) != null } == true ||
+        option.plugin?.let { PresetMusicFreePlugin.find(it.id) != null } == true
     val bodyText = if (restorable) "$label\n${sm.deleteBuiltinMessage}" else label
     Dialog(
         onDismissRequest = onDismiss,

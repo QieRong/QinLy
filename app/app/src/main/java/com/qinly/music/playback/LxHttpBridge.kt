@@ -32,7 +32,7 @@ internal data class LxHttpResponse(
 /**
  * 洛雪自定义源安全 HTTP 桥接层（从 `LxJsEngine.kt` 拆出）：
  * - 强制关闭自动重定向，改由手写逐跳循环控制，严格兼容洛雪 `follow_max = 0 / false` 原样返回 3xx（含 Location）；
- * - 每跳建连前执行字面量 + DNS 解析 IP 私网/环回拦截，阻断 SSRF 与 DNS 重绑定；
+ * - 每跳建连前执行字面量 + DNS 解析 IP 私网/环回拦截以降低 SSRF 风险（解析与实际建连可能分离，仍存在 DNS 重绑定余留风险）；
  * - 301/302/303 按规范降为 GET 并清空 body 与 `Content-Type`，307/308 保留原方法与请求体；
  * - 跨主机重定向自动剥离 `Authorization`/`Cookie`/`Proxy-Authorization`，切跳即刻释放上一跳连接并更新活跃句柄。
  */

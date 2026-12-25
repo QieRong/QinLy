@@ -77,6 +77,7 @@ internal fun DownloadsScreen(
     val tasks by Downloader.tasks.collectAsState()
 
     val activeTasks = remember(tasks) { tasks.filter { it.isActive } }
+    val pausedTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Paused } }
     val failedTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Failed } }
     val doneTasks = remember(tasks) { tasks.filter { it.phase == Downloader.Phase.Done } }
     // 快速连点时只保留一项删除请求，授权返回时按保存的任务和 URI 核对。
@@ -194,6 +195,7 @@ internal fun DownloadsScreen(
                     record = rec,
                     palette = palette,
                     onClick = null,
+                    onPause = { Downloader.pause(rec.taskId) },
                     onCancel = {
                         if (Downloader.cancel(rec.taskId)) {
                             Hints.show("${actions.downloadCancelled} · ${rec.track.title}")
@@ -201,6 +203,29 @@ internal fun DownloadsScreen(
                     },
                     onRetry = null,
                     onRemove = null,
+                )
+                Hairline(palette)
+            }
+        }
+
+        if (pausedTasks.isNotEmpty()) {
+            item {
+                DownloadSectionHeader(
+                    title = "${dc.pausedSection} · ${pausedTasks.size}",
+                    palette = palette,
+                    actionLabel = if (pausedTasks.size > 1) dc.resumeAll else null,
+                    onAction = { Downloader.resumeAllPaused(context) },
+                )
+            }
+            items(pausedTasks, key = { "paused:${it.taskId}" }) { rec ->
+                DownloadTaskRow(
+                    record = rec,
+                    palette = palette,
+                    onClick = { Downloader.resume(context, rec.taskId) },
+                    onPause = null,
+                    onCancel = null,
+                    onRetry = { Downloader.resume(context, rec.taskId) },
+                    onRemove = { requestRemove(rec) },
                 )
                 Hairline(palette)
             }
@@ -220,6 +245,7 @@ internal fun DownloadsScreen(
                     record = rec,
                     palette = palette,
                     onClick = { Downloader.retry(context, rec.taskId) },
+                    onPause = null,
                     onCancel = null,
                     onRetry = { Downloader.retry(context, rec.taskId) },
                     onRemove = { requestRemove(rec) },
@@ -237,6 +263,7 @@ internal fun DownloadsScreen(
                     record = rec,
                     palette = palette,
                     onClick = { playCompleted(rec) },
+                    onPause = null,
                     onCancel = null,
                     onRetry = null,
                     onRemove = { requestRemove(rec) },
@@ -434,6 +461,7 @@ private fun DownloadTaskRow(
     record: DownloadTaskRecord,
     palette: Palette,
     onClick: (() -> Unit)?,
+    onPause: (() -> Unit)?,
     onCancel: (() -> Unit)?,
     onRetry: (() -> Unit)?,
     onRemove: (() -> Unit)?,
@@ -452,6 +480,13 @@ private fun DownloadTaskRow(
             } else null
             listOfNotNull(if (pct > 0) "$pct%" else s.downloading, bytes).joinToString(" · ")
         }
+        Downloader.Phase.Paused -> {
+            val pct = (record.progress * 100).toInt().coerceIn(0, 99)
+            listOfNotNull(
+                dc.errorLabel(record.errorCode),
+                if (pct > 0) "$pct%" else null,
+            ).joinToString(" · ")
+        }
         Downloader.Phase.Tagging, Downloader.Phase.Importing -> s.downloading
         Downloader.Phase.Done -> listOfNotNull(
             record.track.artist.takeIf(String::isNotBlank),
@@ -461,8 +496,10 @@ private fun DownloadTaskRow(
         Downloader.Phase.Failed -> dc.errorLabel(record.errorCode)
     }
 
+    val isPaused = record.phase == Downloader.Phase.Paused
+    val showPause = onPause != null && (record.phase == Downloader.Phase.Queued || record.phase == Downloader.Phase.Downloading)
     val showCancel = onCancel != null && (record.phase == Downloader.Phase.Queued || record.phase == Downloader.Phase.Downloading)
-    val hasTrailingButtons = showCancel || onRetry != null || onRemove != null
+    val hasTrailingButtons = showPause || showCancel || onRetry != null || onRemove != null
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -488,13 +525,13 @@ private fun DownloadTaskRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (record.isActive) {
+            if (record.isActive || (isPaused && record.progress > 0f)) {
                 Spacer(Modifier.height(2.dp))
-                if (record.phase == Downloader.Phase.Downloading && record.progress > 0f) {
+                if ((record.phase == Downloader.Phase.Downloading || isPaused) && record.progress > 0f) {
                     LinearProgressIndicator(
                         progress = { record.progress.coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(),
-                        color = palette.accent,
+                        color = if (isPaused) palette.onBackgroundMuted else palette.accent,
                         trackColor = palette.divider,
                     )
                 } else {
@@ -506,11 +543,19 @@ private fun DownloadTaskRow(
                 }
             }
         }
+        if (showPause) {
+            IconAction(Lucide.Pause, palette, dc.pauseDownload, onClick = onPause!!)
+        }
         if (showCancel) {
             IconAction(Lucide.X, palette, s.cancelDownload, onClick = onCancel!!)
         }
         if (onRetry != null) {
-            IconAction(Lucide.RotateCw, palette, s.retry, onClick = onRetry)
+            IconAction(
+                icon = if (isPaused) Lucide.Play else Lucide.RotateCw,
+                palette = palette,
+                contentDescription = if (isPaused) dc.resumeDownload else s.retry,
+                onClick = onRetry,
+            )
         }
         if (onRemove != null) {
             IconAction(Lucide.Trash2, palette, dc.removeRecord, onClick = onRemove)

@@ -54,7 +54,7 @@ internal class ReplayGainAudioProcessor : BaseAudioProcessor() {
         return inputAudioFormat
     }
 
-    override fun onFlush() {
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
         currentLinearGain = targetLinearGain
     }
 

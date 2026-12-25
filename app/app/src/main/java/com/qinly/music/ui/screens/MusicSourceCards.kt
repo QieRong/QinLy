@@ -1,9 +1,12 @@
 package com.qinly.music.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,8 +42,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qinly.music.data.MusicSourceSelection
-import com.qinly.music.data.userScriptCount
+import com.qinly.music.data.PresetMusicFreePlugin
 import com.qinly.music.data.SourceOption
+import com.qinly.music.data.isMusicFreePlugin
+import com.qinly.music.data.isOpenExtension
+import com.qinly.music.data.userScriptCount
 import com.qinly.music.i18n.LocalStrings
 import com.qinly.music.i18n.downloadCenter
 import com.qinly.music.i18n.sourceManagerExtras
@@ -52,7 +59,8 @@ import java.net.URI
 internal const val SOURCE_FILTER_SHOW_THRESHOLD = 7
 
 internal fun countUserImportedSources(selection: MusicSourceSelection): Int =
-    selection.userScriptCount + selection.configs.size
+    selection.userScriptCount + selection.configs.size +
+        selection.mfPlugins.count { PresetMusicFreePlugin.find(it.id) == null }
 
 internal fun canTestSourceOption(option: SourceOption): Boolean =
     option.resolver != null || option.config?.isBuiltin == false
@@ -76,18 +84,87 @@ internal fun extractDisplayHost(rawUrl: String?): String? {
     }.getOrNull()
 }
 
+internal enum class SourceFilterMode { All, Enabled, Disabled }
+
 internal fun filterSourceOptions(
     options: List<SourceOption>,
     query: String,
+    filterMode: SourceFilterMode = SourceFilterMode.All,
     labelOf: (SourceOption) -> String,
 ): List<SourceOption> {
+    val byState = when (filterMode) {
+        SourceFilterMode.All -> options
+        SourceFilterMode.Enabled -> options.filter { it.enabled }
+        SourceFilterMode.Disabled -> options.filterNot { it.enabled }
+    }
     val q = query.trim()
-    if (q.isEmpty()) return options
-    return options.filter { option ->
+    if (q.isEmpty()) return byState
+    return byState.filter { option ->
         labelOf(option).contains(q, ignoreCase = true) ||
             option.resolver?.version?.contains(q, ignoreCase = true) == true ||
             option.resolver?.author?.contains(q, ignoreCase = true) == true ||
-            (option.config?.takeIf { !it.isBuiltin }?.displayHost?.contains(q, ignoreCase = true) == true)
+            option.plugin?.version?.contains(q, ignoreCase = true) == true ||
+            option.plugin?.author?.contains(q, ignoreCase = true) == true ||
+            (option.config?.takeIf { !it.isBuiltin && !it.isOpenExtension && !it.isMusicFreePlugin }
+                ?.displayHost?.contains(q, ignoreCase = true) == true)
+    }
+}
+
+/** 音源管理页顶部名额摘要（已启用 n/10）与三态筛选条（全部 / 已启用 / 未启用），48dp 触控区自动换行。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SourceQuotaAndFilterBar(
+    enabledCount: Int,
+    maxEnabled: Int,
+    filterMode: SourceFilterMode,
+    palette: Palette,
+    onFilterChange: (SourceFilterMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ex = LocalStrings.current.sourceManagerExtras
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = ex.enabledQuotaLabel(enabledCount, maxEnabled),
+            style = AppTypography.bodySmall,
+            color = if (enabledCount >= maxEnabled) palette.accent else palette.onBackgroundMuted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf(
+                SourceFilterMode.All to ex.filterAll,
+                SourceFilterMode.Enabled to ex.filterEnabled,
+                SourceFilterMode.Disabled to ex.filterDisabled,
+            ).forEach { (mode, label) ->
+                val selected = filterMode == mode
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) palette.accent.copy(alpha = 0.14f) else palette.surface,
+                    border = BorderStroke(1.dp, if (selected) palette.accent else palette.divider),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .selectable(selected = selected, role = Role.Tab, onClick = { onFilterChange(mode) }),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = AppTypography.bodySmall,
+                            color = if (selected) palette.accent else palette.onBackground,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -5,12 +5,17 @@ import android.util.Log
 import com.qinly.music.data.AppPrefs
 import com.qinly.music.data.LxSourceEntry
 import com.qinly.music.data.LxSourceStore
+import com.qinly.music.data.MusicFreePluginEntry
+import com.qinly.music.data.MusicFreeStore
 import com.qinly.music.data.MusicSourceConfig
 import com.qinly.music.data.MusicSourcePrefs
 import com.qinly.music.data.MusicSourceSelection
+import com.qinly.music.data.OpenCatalogCatalog
 import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
-import com.qinly.music.data.normalizedIsrc
+import com.qinly.music.data.isMusicFreePlugin
+import com.qinly.music.data.isOpenExtension
+import com.qinly.music.data.visibleMusicFreePlugins
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -19,9 +24,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import org.json.JSONException
-import org.json.JSONObject
-import java.net.URLEncoder
 import kotlin.math.abs
 
 internal data class MusicSearchPage(val tracks: List<Track>, val nextPage: Int?)
@@ -33,7 +35,7 @@ internal data class DownloadSourceOption(
     val isPrimary: Boolean = false,
 )
 
-/** 音源连通性测试结果，用于音源管理页「测试连接」结构化反馈。 */
+/** 音源连通性测试结果，分层记录接口可达、可搜索、已解析条目与真实播放，杜绝把 HTTP 200 当成播放证明。 */
 internal data class ConnectionTestResult(
     val ok: Boolean,
     val elapsedMs: Long,
@@ -42,6 +44,10 @@ internal data class ConnectionTestResult(
     val workingChannels: List<String> = emptyList(),
     val totalChannels: Int = 0,
     val detail: String? = null,
+    val reachable: Boolean = statusCode != null && statusCode in 200..299,
+    val searchable: Boolean = false,
+    val parsedTrackCount: Int = 0,
+    val playbackVerified: Boolean = false,
 )
 
 /** 下载弹窗可选音源渠道条目（按当前源 → 激活洛雪 JS → 自定义 v1 → 其余已启用自带源顺序排列）。 */
@@ -54,20 +60,17 @@ internal data class DownloadChannelChoice(
 
 internal object OnlineMusicSources {
     private const val TAG = "OnlineMusicSources"
-    private const val DOWNLOAD_URL_CACHE_TTL_MS = 90_000L
     private val lookupSlots = Semaphore(3)
-    private data class CachedLink(val url: String, val expiresAtMs: Long)
-    private val downloadUrlCache = java.util.concurrent.ConcurrentHashMap<String, CachedLink>()
+    internal val downloadLinkCache = DownloadLinkCache()
 
-    private fun downloadCacheKey(trackId: String, quality: Quality, lxId: String?, allowCross: Boolean): String =
-        "$trackId|${quality.name}|${lxId.orEmpty()}|$allowCross"
+    internal fun bumpSourceRevision(): Long = downloadLinkCache.bumpRevision()
 
     internal fun invalidateDownloadUrl(trackId: String) {
-        downloadUrlCache.keys.removeAll { it.startsWith("$trackId|") }
+        downloadLinkCache.invalidateTrack(trackId)
     }
 
     internal fun clearDownloadUrlCacheForTest() {
-        downloadUrlCache.clear()
+        downloadLinkCache.clear()
     }
 
     suspend fun search(
@@ -75,6 +78,7 @@ internal object OnlineMusicSources {
         query: String,
         page: Int = 0,
         activeLx: LxSourceEntry? = null,
+        context: Context? = null,
     ): MusicSearchPage? = withContext(Dispatchers.Default) {
         if (source == null) return@withContext null
         val platform = source.platformCode
@@ -88,7 +92,15 @@ internal object OnlineMusicSources {
             )
             MusicSourceSelection.MIGU.id -> NativeCatalogs.searchMigu(query, page, downloadable = lxUnlocked)
             MusicSourceSelection.FIVESING.id -> NativeCatalogs.searchFiveSing(query, page)
-            else -> ImportedMusicSource.search(source, query, page)
+            else -> when {
+                source.isOpenExtension -> OpenCatalogRegistry.search(source, query, page)
+                source.isMusicFreePlugin && context != null -> {
+                    val plugin = MusicSourcePrefs.observe(context).value.visibleMusicFreePlugins
+                        .firstOrNull { it.id == source.id }
+                    plugin?.let { MusicFreeJsEngine.search(context, it, query, page) }
+                }
+                else -> ImportedMusicSource.search(source, query, page)
+            }
         }
     }
 
@@ -148,11 +160,13 @@ internal object OnlineMusicSources {
 
     /**
      * 计算当前音源支持的全部下载/播放档位（按 128k → 320k → FLAC 升序）：
-     * - 激活洛雪 JS 且声明了具体音质表时，以脚本声明与原生自带能力取并集（不虚标不支持的高档）；
-     * - 仅按用户自行导入音源或激活脚本实际声明的档位返回可用音质。
+     * - 激活兼容脚本且声明了具体音质表时，以脚本声明与槽位默认能力取并集（不虚标不支持的高档）；
+     * - 通道 D 默认支持无损，通道 A/B 支持 128k+320k，通道 C 仅 128k。
      */
     internal fun supportedQualitiesFor(sources: MusicSourceSelection, cfg: MusicSourceConfig?): List<Quality> {
         if (cfg == null) return listOf(Quality.NORMAL, Quality.HIGH)
+        if (cfg.isOpenExtension) return OpenCatalogRegistry.supportedQualities(cfg.id)
+        if (cfg.isMusicFreePlugin) return listOf(Quality.NORMAL, Quality.HIGH, Quality.LOSSLESS)
         val result = linkedSetOf<Quality>()
         val platform = cfg.platformCode
         val lx = sources.activeLxSource
@@ -208,6 +222,7 @@ internal object OnlineMusicSources {
 
     /** 判断音源通道当前是否具备实际取链能力（排除未激活对应脚本的 E/F 空壳通道）。 */
     internal fun canResolveChannel(sources: MusicSourceSelection, cfg: MusicSourceConfig): Boolean {
+        if (cfg.isOpenExtension || cfg.isMusicFreePlugin) return sources.isBuiltinEnabled(cfg.id)
         val platform = cfg.platformCode
         val lxSupports = platform != null && sources.activeLxSource?.supportsPlatform(platform) == true
         if (lxSupports) return true
@@ -222,9 +237,9 @@ internal object OnlineMusicSources {
     }
 
     /**
-     * 按音质档位获取下载直链：
-     * - 90 秒短 TTL 复用下载弹窗预览探测已校验的直链，避免 1 秒双连击触发上游接口频控；
-     * - 优先使用用户激活的洛雪 JS 音源，失败按已启用原生源及单次跨源同录音回落（不重复执行两遍）。
+     * 按音质档位获取下载直链（评审 22/25/27 统一验权与修订绑定缓存）：
+     * - 完整验权先于缓存读取；显式禁止下载的原源请求数为 0，严禁改写 `track.downloadable`；
+     * - 缓存键绑定来源、曲目、音质、配置修订号与解析器版本，来源变动即时失效且旧请求不可回填。
      */
     suspend fun downloadUrl(
         context: Context,
@@ -235,47 +250,81 @@ internal object OnlineMusicSources {
     ): String? {
         if (AppPrefs.offlineOnly(context)) return null
         val sel = MusicSourcePrefs.observe(context).value
-        val activeLxId = sel.activeLxSourceId
-        val cacheKey = downloadCacheKey(track.id, quality, activeLxId, allowCrossFallback)
-        val exactKey = downloadCacheKey(track.id, quality, activeLxId, false)
-        val now = System.currentTimeMillis()
-        val originCfg = sourceOfTrack(sel, track)
-        val cacheAllowed = allowCrossFallback || originCfg == null || canResolveChannel(sel, originCfg)
-        if (!bypassCache && cacheAllowed) {
-            (downloadUrlCache[cacheKey] ?: downloadUrlCache[exactKey])
-                ?.takeIf { it.expiresAtMs > now }
-                ?.let { return it.url }
-        }
-        val activeLx = sel.activeLxSource
-        val unlockedByLx = activeLx != null && sourceOfTrack(sel, track)?.platformCode?.let(activeLx::supportsPlatform) == true
-        val effectiveTrack = if (unlockedByLx || allowCrossFallback) track.copy(downloadable = true) else track
-        val primary = resolveDownloadUrl(
-            track = effectiveTrack,
+        return resolveAuthorizedDownloadUrl(
+            sources = sel,
+            track = track,
             quality = quality,
-            imported = {
-                // 统一在顶层做单次跨源回落，避免 resolveViaLxOrNative 与外层重复查两遍。
-                resolveViaLxOrNative(
-                    context, effectiveTrack, quality = quality, download = true, allowCrossFallback = false,
+            allowCrossFallback = allowCrossFallback,
+            bypassCache = bypassCache,
+            cache = downloadLinkCache,
+            primaryResolver = {
+                resolveDownloadUrl(
+                    track = track,
+                    quality = quality,
+                    imported = {
+                        resolveViaLxOrNative(
+                            context, track, quality = quality, download = true, allowCrossFallback = false,
+                        )
+                    },
+                    kuwoPrimary = {
+                        resolveKuwoWithLx(context, track, quality, refresh = false, download = true)
+                    },
                 )
             },
-            kuwoPrimary = {
-                resolveKuwoWithLx(context, effectiveTrack, quality, refresh = false, download = true)
+            crossFallbackResolver = { originId ->
+                crossSourceFallbackUrl(context, sel, track, originId, quality, download = true)
             },
         )
-        val resolved = primary ?: if (allowCrossFallback) {
-            val originId = sourceOfTrack(sel, track)?.id.orEmpty()
-            crossSourceFallbackUrl(context, sel, track, originId, quality, download = true)
+    }
+
+    /** 可纯 JVM 直测的统一验权与修订绑定缓存核心（生产与单测同路径，杜绝绕过）。 */
+    internal suspend fun resolveAuthorizedDownloadUrl(
+        sources: MusicSourceSelection,
+        track: Track,
+        quality: Quality = Quality.HIGH,
+        allowCrossFallback: Boolean = false,
+        bypassCache: Boolean = false,
+        cache: DownloadLinkCache = downloadLinkCache,
+        nowMs: () -> Long = System::currentTimeMillis,
+        primaryResolver: suspend () -> String?,
+        crossFallbackResolver: suspend (originSourceId: String) -> String?,
+    ): String? {
+        val capturedRevision = cache.currentRevision()
+        val originCfg = sourceOfTrack(sources, track)
+        val primaryAllowed = canAttemptPrimaryDownload(track, originCfg, sources)
+        val fallbackAllowed = allowCrossFallback && sources.activeSearchSources.any { cfg ->
+            cfg.id != originCfg?.id && canSourceDownload(sources, cfg)
+        }
+        if (!primaryAllowed && !fallbackAllowed) return null
+
+        val activeLx = sources.activeLxSource
+        val cacheKey = DownloadLinkCache.Key(
+            sourceId = originCfg?.id.orEmpty(),
+            trackId = track.id,
+            quality = quality,
+            revision = capturedRevision,
+            lxId = activeLx?.id.orEmpty(),
+            lxUpdatedAt = activeLx?.updatedAt ?: 0L,
+            allowCrossFallback = allowCrossFallback,
+        )
+        val exactKey = cacheKey.copy(allowCrossFallback = false)
+        if (!bypassCache) {
+            val now = nowMs()
+            val hit = cache.get(cacheKey, now) ?: if (primaryAllowed) cache.get(exactKey, now) else null
+            if (hit != null) return hit
+        }
+
+        // 严禁把 track.downloadable == false 改写为 true：受限原源请求数恒为 0。
+        val primary = if (primaryAllowed) primaryResolver() else null
+        val resolved = primary ?: if (fallbackAllowed) {
+            crossFallbackResolver(originCfg?.id.orEmpty())
         } else {
             null
         }
         if (!resolved.isNullOrBlank()) {
-            val exp = System.currentTimeMillis() + DOWNLOAD_URL_CACHE_TTL_MS
-            downloadUrlCache[cacheKey] = CachedLink(resolved, exp)
-            if (primary != null) downloadUrlCache[exactKey] = CachedLink(resolved, exp)
-            if (downloadUrlCache.size > 64) {
-                val cutoff = System.currentTimeMillis()
-                downloadUrlCache.entries.removeIf { it.value.expiresAtMs <= cutoff }
-            }
+            val ts = nowMs()
+            cache.put(cacheKey, resolved, ts)
+            if (primary != null) cache.put(exactKey, resolved, ts)
         }
         return resolved
     }
@@ -366,7 +415,19 @@ internal object OnlineMusicSources {
             }
             return null
         }
-        // 2. 匹配用户导入的青律 v1 JSON 源（已关闭源禁止解析）
+        // 2. 匹配公开开放扩展源（仅启用时允许取链）
+        for (openCfg in OpenCatalogCatalog.ALL_OPEN_SOURCES) {
+            val remoteId = openCfg.remoteTrackId(track.id) ?: continue
+            if (!sel.isBuiltinEnabled(openCfg.id)) return null
+            return OpenCatalogRegistry.resolveAudioUrl(openCfg, remoteId, quality)
+        }
+        // 2b. 匹配扩展插件源（仅启用时允许取链）
+        MusicFreeStore.parseTrackId(track.id)?.let { (pluginId, _) ->
+            if (!sel.isBuiltinEnabled(pluginId)) return null
+            val entry = sel.visibleMusicFreePlugins.firstOrNull { it.id == pluginId } ?: return null
+            return MusicFreeJsEngine.resolveMediaUrl(context, entry, track, quality)
+        }
+        // 3. 匹配用户导入的青律 v1 JSON 源（已关闭源禁止解析）
         val config = sel.configs.firstOrNull {
             it.id !in sel.disabledUnlockedBuiltins && it.remoteTrackId(track.id) != null
         } ?: return null
@@ -375,11 +436,36 @@ internal object OnlineMusicSources {
         return ImportedMusicSource.link(config, path, id)
     }
 
-    /** 定位曲目当前所属的音源配置（内置 A~F 或自定义 v1）。 */
+    /** 定位曲目当前所属的音源配置（内置 A~F、公开扩展 G/H、扩展插件或自定义 v1）。 */
     internal fun sourceOfTrack(sources: MusicSourceSelection, track: Track): MusicSourceConfig? {
         if (track.source == TrackSource.Kuwo) return MusicSourceSelection.KUWO
-        return (MusicSourceSelection.ALL_PLATFORMS + sources.configs)
+        MusicFreeStore.parseTrackId(track.id)?.let { (pluginId, _) ->
+            return sources.visibleMusicFreePlugins.firstOrNull { it.id == pluginId }?.toSourceConfig()
+        }
+        return (MusicSourceSelection.ALL_PLATFORMS + OpenCatalogCatalog.ALL_OPEN_SOURCES + sources.configs)
             .firstOrNull { it.remoteTrackId(track.id) != null }
+    }
+
+    /** 端到端测试扩展插件连通性：实搜公开样本并尝试取出音频直链，不误把脚本加载成功当播放通过。 */
+    suspend fun testMusicFreePlugin(context: Context, plugin: MusicFreePluginEntry): ConnectionTestResult {
+        val start = System.currentTimeMillis()
+        val page = MusicFreeJsEngine.search(context, plugin, "晴天", 0)
+        val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        if (page == null) {
+            return ConnectionTestResult(ok = false, elapsedMs = elapsed, errorKind = HttpErrorKind.ParseError)
+        }
+        val first = page.tracks.firstOrNull()
+        val mediaUrl = first?.let { MusicFreeJsEngine.resolveMediaUrl(context, plugin, it, Quality.NORMAL) }
+        val totalElapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        return ConnectionTestResult(
+            ok = mediaUrl != null,
+            elapsedMs = totalElapsed,
+            reachable = true,
+            searchable = page.tracks.isNotEmpty(),
+            parsedTrackCount = page.tracks.size,
+            playbackVerified = mediaUrl != null,
+            errorKind = if (mediaUrl == null) HttpErrorKind.ParseError else null,
+        )
     }
 
     /**
@@ -405,7 +491,7 @@ internal object OnlineMusicSources {
         }
         val candidates = linkedMapOf<String, MusicSourceConfig>()
         if (current != null && (current.downloadPath != null || current.isBuiltin)) {
-            val currentAllowed = current.id in enabledList.map { it.id } || track.downloadable
+            val currentAllowed = current.id in enabledList.map { it.id } && canAttemptPrimaryDownload(track, current, sources)
             if (currentAllowed) candidates[current.id] = current
         }
         // 优先排入由激活洛雪 JS 支持的通道
@@ -427,7 +513,7 @@ internal object OnlineMusicSources {
                 source = cfg,
                 isCurrentSource = cfg.id == current?.id,
                 poweredByLxName = lxName,
-                host = if (cfg.isBuiltin) null else cfg.displayHost,
+                host = if (cfg.isBuiltin || cfg.isOpenExtension) null else cfg.displayHost,
             )
         }
     }
@@ -479,9 +565,9 @@ internal object OnlineMusicSources {
         quality: Quality,
         download: Boolean,
     ): String? {
-        // 仅尝试真正具备取链能力的备选通道（过滤未激活脚本的空壳 E/F），不再硬截断前 3 个。
+        // 仅尝试真正具备取链与下载能力的备选通道（过滤未激活脚本的空壳 E/F 及无 downloadPath 源），不再硬截断前 3 个。
         val fallbackSources = sel.activeSearchSources.filter { cfg ->
-            cfg.id != originSourceId && canResolveChannel(sel, cfg)
+            cfg.id != originSourceId && if (download) canSourceDownload(sel, cfg) else canResolveChannel(sel, cfg)
         }
         for (altSource in fallbackSources) {
             val matched = findSameTrackInSource(
@@ -490,6 +576,7 @@ internal object OnlineMusicSources {
                 activeLx = sel.activeLxSource,
                 allowRelaxedDuration = !download,
             ) ?: continue
+            if (download && !canDownloadMatchedCandidate(track, matched, altSource, sel)) continue
             val altQuality = if (download) quality else resolvePlaybackQuality(sel, matched, quality)
             val url = when (matched.source) {
                 TrackSource.Kuwo -> resolveKuwoWithLx(context, matched, altQuality, refresh = false, download = download)
@@ -548,7 +635,11 @@ internal object OnlineMusicSources {
             ok = orderedWorking.isNotEmpty(),
             elapsedMs = elapsed,
             workingChannels = orderedWorking,
-            totalChannels = tested.coerceAtLeast(channels.size),
+            totalChannels = tested,
+            reachable = true,
+            searchable = false,
+            parsedTrackCount = orderedWorking.size,
+            playbackVerified = false,
         )
     }
 
@@ -584,136 +675,4 @@ internal object OnlineMusicSources {
 
     private fun MusicSourceConfig.canLookUp(track: Track): Boolean =
         downloadPath != null && recordingPath != null && remoteTrackId(track.id) == null
-}
-
-internal object ImportedMusicSource {
-    private const val PAGE_SIZE = 30
-    private const val MAX_RESPONSE_CHARS = 1024 * 1024
-
-    @Volatile var lastFailure: HttpOutcome.Failure? = null
-        private set
-
-    suspend fun search(source: MusicSourceConfig, query: String, page: Int): MusicSearchPage? {
-        val response = request(source.origin + source.searchPath + "?q=${encode(query)}&page=$page&limit=$PAGE_SIZE")
-            ?: return null
-        return parsePage(source, query, page, response)
-    }
-
-    suspend fun link(source: MusicSourceConfig, path: String, id: String): String? =
-        request(source.origin + path + "?id=${encode(id)}")?.let(::parseLink)
-
-    suspend fun recording(source: MusicSourceConfig, isrc: String): Track? {
-        val path = source.recordingPath ?: return null
-        val row = request(source.origin + path + "?isrc=${encode(isrc)}")?.optJSONObject("item") ?: return null
-        return parseTrack(source, row)
-    }
-
-    /** 发送一次最小查询验证自定义 v1 音源连通性、响应状态码、JSON 协议合规性与耗时。 */
-    suspend fun testConnection(source: MusicSourceConfig): ConnectionTestResult {
-        val url = source.origin + source.searchPath + "?q=music&page=0&limit=1"
-        val outcome = QinlyHttp.getText(
-            url = url,
-            headers = mapOf("Accept" to "application/json"),
-            connectTimeoutMs = 8_000,
-            readTimeoutMs = 8_000,
-            maxBytes = MAX_RESPONSE_CHARS,
-            followRedirects = false,
-            allowHttp = false,
-            allowPrivateHosts = false,
-            retryOnce = false,
-            breaker = null,
-        )
-        return when (outcome) {
-            is HttpOutcome.Failure -> ConnectionTestResult(
-                ok = false,
-                elapsedMs = outcome.elapsedMs,
-                statusCode = outcome.statusCode,
-                errorKind = outcome.kind,
-                detail = outcome.detail,
-            )
-            is HttpOutcome.Ok -> {
-                val parsed = try { JSONObject(outcome.value) } catch (_: JSONException) { null }
-                val validSchema = parsed?.optJSONArray("items") != null
-                ConnectionTestResult(
-                    ok = validSchema,
-                    elapsedMs = outcome.elapsedMs,
-                    statusCode = outcome.statusCode,
-                    errorKind = if (validSchema) null else HttpErrorKind.ParseError,
-                )
-            }
-        }
-    }
-
-    internal fun parseLink(response: JSONObject): String? =
-        response.optString("url").trim().let(MusicSourceConfig::httpsUri)?.toASCIIString()
-
-    internal fun parsePage(
-        source: MusicSourceConfig,
-        query: String,
-        page: Int,
-        response: JSONObject,
-    ): MusicSearchPage? {
-        val rows = response.optJSONArray("items") ?: return null
-        val candidates = (0 until minOf(rows.length(), PAGE_SIZE)).mapNotNull { index ->
-            val row = rows.optJSONObject(index) ?: return@mapNotNull null
-            val track = parseTrack(source, row) ?: return@mapNotNull null
-            SearchHit(track, original = row.opt("original") as? Boolean)
-        }
-        if (candidates.isEmpty() && rows.length() > 0) return null
-        val nextPage = response.optInt("nextPage", -1).takeIf { it > page && candidates.isNotEmpty() }
-        return MusicSearchPage(SearchRanking.rank(candidates, query), nextPage)
-    }
-
-    private fun parseTrack(source: MusicSourceConfig, row: JSONObject): Track? {
-        val id = (row.opt("id") as? String)?.let(source::trackId) ?: return null
-        val title = (row.opt("title") as? String)?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        val durationMs = row.optLong("durationMs").takeIf { it in 1..86_400_000L } ?: 0L
-        val seconds = durationMs / 1000
-        val duration = if (durationMs <= 0) "--:--" else "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
-        return Track(
-            id = id,
-            title = title.take(300),
-            artist = (row.opt("artist") as? String).orEmpty().take(300),
-            album = (row.opt("album") as? String).orEmpty().take(300),
-            duration = duration,
-            durationMs = durationMs,
-            source = TrackSource.Imported,
-            artworkUrl = (row.opt("artworkUrl") as? String)?.trim()
-                ?.let(MusicSourceConfig::httpsUri)?.toASCIIString(),
-            downloadable = source.downloadPath != null && row.optBoolean("downloadable", true),
-            isrc = row.optString("isrc").normalizedIsrc(),
-        )
-    }
-
-    private suspend fun request(url: String): JSONObject? {
-        val outcome = QinlyHttp.getText(
-            url = url,
-            headers = mapOf("Accept" to "application/json"),
-            connectTimeoutMs = 8_000,
-            readTimeoutMs = 8_000,
-            maxBytes = MAX_RESPONSE_CHARS,
-            followRedirects = false,
-            allowHttp = false,
-            allowPrivateHosts = false,
-            retryOnce = true,
-            breaker = QinlyHttp.sourceBreaker,
-        )
-        return when (outcome) {
-            is HttpOutcome.Ok -> {
-                lastFailure = null
-                try {
-                    JSONObject(outcome.value)
-                } catch (_: JSONException) {
-                    lastFailure = HttpOutcome.Failure(HttpErrorKind.ParseError, outcome.statusCode, elapsedMs = outcome.elapsedMs)
-                    null
-                }
-            }
-            is HttpOutcome.Failure -> {
-                lastFailure = outcome
-                null
-            }
-        }
-    }
-
-    private fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
 }

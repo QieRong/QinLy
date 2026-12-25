@@ -66,7 +66,7 @@ internal data class VersionReleaseNote(
 )
 
 /**
- * 历史版本更新与修复记录（严禁出现任何真实商业平台名）。
+ * 历史版本更新记录（严禁出现任何真实商业平台名）。
  * 各版使用六语记录。默认全部折叠，点击卡片平滑展开。
  */
 internal object VersionHistoryData {
@@ -100,6 +100,50 @@ internal object VersionHistoryData {
             AppLanguage.En, AppLanguage.System -> en
         }
         return listOf(
+            VersionReleaseNote("v0.7.0.3", "2026-12-25", listOf(
+                line(
+                    "下载支持离线或网络受限时自动暂停并保留分片，恢复联网后可一键续传。",
+                    "下載支援離線或網路受限時自動暫停並保留分片，恢復連線後可一鍵續傳。",
+                    "Downloads pause automatically when offline or restricted, keeping partial files for one-tap resume.",
+                    "オフラインや通信制限時にダウンロードを自動一時停止して途中データを保持し、復帰後にすぐ再開できます。",
+                    "오프라인이나 네트워크 제한 시 다운로드를 자동 일시정지하고 조각 파일을 보존해 바로 이어받을 수 있습니다.",
+                    "Las descargas se pausan automáticamente sin conexión o con restricciones, conservando el progreso para reanudarlas.",
+                ),
+                line(
+                    "曲库支持导入扩展插件与合集清单，导入条数不限，所有通道共用十个独立开启名额。",
+                    "曲庫支援匯入擴充外掛與合集清單，匯入數量不限，所有通道共用十個獨立啟用名額。",
+                    "Import extension plugins and collections without count limits; all channels share ten active slots.",
+                    "拡張プラグインやコレクションを件数制限なく取り込め、全チャンネルで最大10件の有効枠を共有します。",
+                    "확장 플러그인과 모음을 개수 제한 없이 가져올 수 있으며 모든 채널이 최대 10개의 활성 슬롯을 공유합니다.",
+                    "Importa complementos y colecciones sin límite; todos los canales comparten diez ranuras activas.",
+                ),
+                line(
+                    "换机备份升级至新格式，精准重绑本地歌曲与编辑，并支持自选是否同步设备配置。",
+                    "換機備份升級至新格式，精準重綁本機歌曲與編輯，並可自行決定是否同步裝置偏好。",
+                    "Upgraded backup format matches local tracks and edits across devices, with optional device-settings restore.",
+                    "バックアップ形式を刷新し、端末移行時のローカル曲と編集を正確に再照合。端末設定の復元も任意で選べます。",
+                    "백업 형식을 업그레이드해 기기 변경 시 로컬 곡과 편집 내용을 정확히 다시 연결하며 기기 설정 복원도 선택할 수 있습니다.",
+                    "Formato de copia mejorado para revincular pistas y ediciones al cambiar de dispositivo, con restauración opcional de ajustes.",
+                ),
+            )),
+            VersionReleaseNote("v0.7.0.2", "2026-12-25", listOf(
+                line(
+                    "改善息屏时的在线播放。遇到无法播放的歌曲会自动跳过，连续三首失败后停止。",
+                    "改善螢幕關閉時的線上播放。遇到無法播放的歌曲會自動跳過，連續三首失敗後停止。",
+                    "Improved streaming with the screen off. Unplayable tracks are skipped until three in a row fail.",
+                    "画面消灯時のストリーミングを改善しました。再生できない曲はスキップし、3曲連続で失敗すると停止します。",
+                    "화면이 꺼진 상태의 스트리밍을 개선했습니다. 재생할 수 없는 곡은 건너뛰고 세 곡 연속 실패하면 멈춥니다.",
+                    "Mejoras al reproducir con la pantalla apagada. Si fallan tres canciones seguidas, la reproducción se detiene.",
+                ),
+                line(
+                    "下载和重试更稳定。导入的脚本意外退出后，可重新尝试播放。",
+                    "下載和重試更穩定。匯入的指令碼意外結束後，可重新嘗試播放。",
+                    "Improved download starts and retries, and added recovery when a source script stops unexpectedly.",
+                    "ダウンロード開始時と再試行時の安定性を高め、外部スクリプトの予期しない終了に対応しました。",
+                    "다운로드 시작과 재시도의 안정성을 높이고 음원 스크립트의 예기치 않은 종료에 대응했습니다.",
+                    "Mejoras al iniciar y reintentar descargas y al recuperarse de cierres inesperados de los scripts de las fuentes.",
+                ),
+            )),
             VersionReleaseNote("v0.7.0.1", "2026-12-24", listOf(
                 line(
                     "在搜索框旁切换曲库，长列表支持按名称筛选。",

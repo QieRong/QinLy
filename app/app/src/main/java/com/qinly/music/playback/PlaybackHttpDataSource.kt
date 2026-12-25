@@ -49,6 +49,12 @@ internal fun openPlaybackStream(
             connection.connectTimeout = 8_000
             connection.readTimeout = 8_000
             requestHeaders.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+            OpenCatalogRegistry.streamHeadersFor(current).forEach { (name, value) ->
+                if (requestHeaders.keys.none { it.equals(name, ignoreCase = true) }) connection.setRequestProperty(name, value)
+            }
+            MusicFreeJsEngine.headersForMediaUrl(current).forEach { (name, value) ->
+                if (requestHeaders.keys.none { it.equals(name, ignoreCase = true) }) connection.setRequestProperty(name, value)
+            }
             connection.setRequestProperty("Accept-Encoding", "identity")
             if (position != 0L || length >= 0) {
                 val end = if (length >= 0) (position + length - 1).toString() else ""

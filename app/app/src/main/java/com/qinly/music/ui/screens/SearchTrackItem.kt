@@ -16,8 +16,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.qinly.music.i18n.LocalStrings
+import com.qinly.music.i18n.downloadCenter
 import com.qinly.music.playback.Downloader
 import com.qinly.music.ui.components.IconAction
 import com.qinly.music.ui.components.TrackActionsMenu
@@ -51,13 +53,17 @@ internal fun SearchDownloadStatus(
         }
         return
     }
+    if (state?.phase == Downloader.Phase.Paused && !downloaded) {
+        IconAction(Lucide.Play, palette, s.downloadCenter.resumeDownload, tint = palette.accent, onClick = onRetry)
+        return
+    }
     if (state?.phase == Downloader.Phase.Failed && !downloaded) {
         IconAction(Lucide.RotateCw, palette, s.retry, onClick = onRetry)
         return
     }
     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
         when (state?.phase) {
-            Downloader.Phase.Failed -> Unit
+            Downloader.Phase.Failed, Downloader.Phase.Paused -> Unit
             Downloader.Phase.Queued, Downloader.Phase.Downloading, Downloader.Phase.Tagging, Downloader.Phase.Importing ->
                 Icon(Lucide.Download, s.downloading, tint = palette.accent, modifier = Modifier.size(24.dp))
             null, Downloader.Phase.Done -> if (downloaded) {
@@ -87,11 +93,15 @@ internal fun SearchTrackMenu(
 ) {
     val s = LocalStrings.current
     val phase = state?.phase
-    val running = phase != null && phase != Downloader.Phase.Done && phase != Downloader.Phase.Failed
+    val running = phase != null &&
+        phase != Downloader.Phase.Done &&
+        phase != Downloader.Phase.Failed &&
+        phase != Downloader.Phase.Paused
     val cancellable = phase == Downloader.Phase.Queued || phase == Downloader.Phase.Downloading
+    val paused = phase == Downloader.Phase.Paused && !downloaded
     val failed = phase == Downloader.Phase.Failed && !downloaded
     val percent = state?.progress?.let { (it * 100).toInt().coerceIn(0, 99) } ?: 0
-    // 按同一状态决定图标、文案和回调，避免曲库刷新时把取消操作标成“已下载”。
+    // 按同一状态决定图标、文案和回调，避免曲库刷新时把取消或暂停操作标成“已下载”。
     val downloadAction = when {
         cancellable -> TrackMenuAction(
             Lucide.X,
@@ -100,11 +110,12 @@ internal fun SearchTrackMenu(
         )
         running -> TrackMenuAction(Lucide.Download, s.downloading, enabled = false) {}
         downloaded -> TrackMenuAction(Lucide.CircleCheck, downloadedLabel, enabled = false, selected = true) {}
+        paused -> TrackMenuAction(Lucide.Play, s.downloadCenter.resumeDownload, onClick = onRetryDownload)
         failed -> TrackMenuAction(Lucide.RotateCw, s.retry, onClick = onRetryDownload)
         else -> TrackMenuAction(Lucide.Download, s.download, enabled = canDownload, onClick = onDownload)
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // 显性直达下载入口：进行中显示环形进度+取消，失败显示重试，未下载显示下载按钮，已入库保留副标题绿勾不重复占位。
+        // 显性直达下载入口：进行中显示环形进度+取消，暂停显示继续，失败显示重试，未下载显示下载按钮。
         if (running && !cancellable) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
@@ -126,6 +137,8 @@ internal fun SearchTrackMenu(
                 }
                 IconAction(Lucide.X, palette, desc, onClick = onCancelDownload)
             }
+        } else if (paused) {
+            IconAction(Lucide.Play, palette, s.downloadCenter.resumeDownload, tint = palette.accent, onClick = onRetryDownload)
         } else if (failed) {
             IconAction(Lucide.RotateCw, palette, s.retry, tint = palette.accent, onClick = onRetryDownload)
         } else if (!downloaded && canDownload) {
@@ -154,7 +167,7 @@ internal fun SearchTrackMenu(
 @Composable
 internal fun CenteredHint(text: String, palette: Palette, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-        Text(text, style = AppTypography.bodyLarge, color = palette.onBackgroundMuted)
+        Text(text, style = AppTypography.bodyLarge, color = palette.onBackgroundMuted, textAlign = TextAlign.Center)
     }
 }
 
@@ -171,7 +184,7 @@ internal fun CenteredAction(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(message, style = AppTypography.bodyLarge, color = palette.onBackground)
+        Text(message, style = AppTypography.bodyLarge, color = palette.onBackground, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = onClick) { Text(action, color = palette.accent) }
     }

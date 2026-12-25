@@ -4,24 +4,52 @@ import com.qinly.music.data.LxSourceEntry
 import com.qinly.music.data.LxSourceStore
 import com.qinly.music.data.MusicSourceConfig
 import com.qinly.music.data.MusicSourceSelection
+import com.qinly.music.data.OpenCatalogCatalog
 import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
+import com.qinly.music.data.enabledSourceCount
+import com.qinly.music.data.enabledSourceKeys
+import com.qinly.music.data.searchableSourceOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LxAndSourcesV2Test {
 
-    @Test fun publicBuildStartsWithZeroBuiltinSourcesAndSupportsCustomImports() {
+    @Test fun publicBuildStartsWithZeroBuiltinsAndLxNeverImplicitlyOpensCatalogs() {
         val empty = MusicSourceSelection()
         assertFalse(empty.hasAnyOnlineSource)
         assertTrue(empty.activeSearchSources.isEmpty())
         assertTrue(empty.visibleBuiltins.isEmpty())
         assertTrue(empty.visibleCatalogChannels.isEmpty())
         assertTrue(empty.unlockedExtraChannels.isEmpty())
+        assertEquals("E", MusicSourceSelection.QQ.displayCode)
+        assertEquals("F", MusicSourceSelection.MIGU.displayCode)
 
+        val lx = LxSourceEntry(
+            id = "lx:demo",
+            name = "示例脚本",
+            version = "1",
+            platforms = listOf("wy", "tx", "kw", "kg", "mg"),
+            qualities = mapOf("wy" to listOf("128k", "320k", "flac")),
+        )
+        val lxOnly = empty.copy(
+            lxSources = listOf(lx),
+            activeLxSourceId = lx.id,
+            enabledBuiltins = setOf(lx.id),
+        )
+        assertFalse(lxOnly.hasAnyOnlineSource)
+        assertTrue(lxOnly.unlockedExtraChannels.isEmpty())
+        assertTrue(lxOnly.activeSearchSources.isEmpty())
+        assertNull(lxOnly.selected)
+        assertTrue(lxOnly.searchableSourceOptions.isEmpty())
+        assertEquals(setOf(lx.id), lxOnly.enabledSourceKeys)
+        assertEquals(1, lxOnly.enabledSourceCount)
+
+        // 显式开启开放扩展或自定义曲库后才进入搜索源，脚本仍只占 1 个名额
         val custom = MusicSourceConfig(
             id = "demo-v1",
             name = "示例曲库",
@@ -31,10 +59,16 @@ class LxAndSourcesV2Test {
             downloadPath = "/download",
             recordingPath = null,
         )
-        val withCustom = empty.copy(configs = listOf(custom))
-        assertTrue(withCustom.hasAnyOnlineSource)
-        assertEquals(listOf(custom), withCustom.activeSearchSources)
-        assertEquals(custom.id, withCustom.selected?.id)
+        val explicit = empty.copy(
+            configs = listOf(custom),
+            lxSources = listOf(lx),
+            activeLxSourceId = lx.id,
+            enabledBuiltins = setOf(lx.id, OpenCatalogCatalog.OPEN_G.id),
+        )
+        assertTrue(explicit.hasAnyOnlineSource)
+        assertEquals(listOf(custom, OpenCatalogCatalog.OPEN_G), explicit.activeSearchSources)
+        assertEquals(custom.id, explicit.selected?.id)
+        assertEquals(3, explicit.enabledSourceCount)
     }
 
     @Test fun lxScriptHeaderAndObfuscatedDetectionWorks() {
@@ -81,8 +115,9 @@ class LxAndSourcesV2Test {
         assertEquals("0027oMO61wWi55", tx["songmid"])
     }
 
-    @Test fun cleanHtmlAndTrackNamespaceWork() {
+    @Test fun nativeCatalogHtmlCleanAndTrackNamespaceWork() {
         assertEquals("孤勇者", NativeCatalogs.cleanHtml("<em>孤勇者</em> &amp; 伴奏").substringBefore(" &"))
+
         val qqId = MusicSourceSelection.QQ.trackId("0027oMO61wWi55")
         assertNotNull(qqId)
         assertEquals("0027oMO61wWi55", MusicSourceSelection.QQ.remoteTrackId(qqId!!))

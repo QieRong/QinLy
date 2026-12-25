@@ -39,17 +39,27 @@ internal fun sourceOptionToggle(select: Boolean = false): (SourceOption, Boolean
     val scope = rememberCoroutineScope()
     return { option, on ->
         val preset = option.resolver?.let { PresetResolver.find(it.id) }
+        val plugin = option.plugin
         val current = MusicSourcePrefs.observe(context).value
         val needsInstall = preset != null && current.lxSources.none { it.id == preset.id }
-        // 快速连点只受理首个初始化请求，切页后取消，未安装预置源不在离线时拉取，已安装预置源直接切换不重载。
+        val needsPluginInstall = plugin != null && MusicFreeStore.readScript(context, plugin.id) == null
+        // 快速连点只受理首个初始化请求，切页后取消，未安装预置源/插件不在离线时拉取，已安装直接切换不重载。
         when {
             current.loadingResolverId != null -> Unit
-            on && needsInstall && AppPrefs.offlineOnly(context) -> Hints.show(s.wbUi.offlineModeBlocked)
+            on && (needsInstall || needsPluginInstall) && AppPrefs.offlineOnly(context) -> Hints.show(s.wbUi.offlineModeBlocked)
             on && preset != null && needsInstall -> scope.launch {
                 val result = MusicSourcePrefs.preparePreset(context, preset, activate = true)
                 s.resolverError(result)?.let { Hints.show(it, tone = HintTone.Error) }
             }
-            else -> MusicSourcePrefs.changeOption(context, option.key, on, select)
+            on && plugin != null && needsPluginInstall -> scope.launch {
+                val result = MusicFreeSourceOps.prepareAndEnablePlugin(context, plugin, activate = true)
+                s.resolverError(result)?.let { Hints.show(it, tone = HintTone.Error) }
+            }
+            else -> {
+                if (!MusicSourcePrefs.changeOption(context, option.key, on, select)) {
+                    Hints.show(s.musicSourcesFull, tone = HintTone.Error)
+                }
+            }
         }
     }
 }
@@ -68,8 +78,10 @@ internal fun SearchWithSource(
     field: @Composable (Modifier) -> Unit,
 ) {
     val s = LocalStrings.current
-    val options = remember(sources) { sources.sourceOptions.filter { it.enabled } }
-    val active = options.find { it.key == sources.selectedOptionKey }
+    // 评审 13 / D2：搜索页只展示已启用且具备搜索能力的曲库源，解析脚本单列于管理页不再顶替搜索目标。
+    val options = remember(sources) { sources.searchableSourceOptions }
+    val active = options.find { it.key == sources.selectedOptionKey } ?: options.firstOrNull()
+    val hasResolverOnly = options.isEmpty() && sources.activeLxSource != null
     val label = active?.let { s.sourceOptionLabel(it) } ?: s.musicSources
     val toggle = sourceOptionToggle(select = true)
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -88,7 +100,12 @@ internal fun SearchWithSource(
                 enabled = enabled && sources.loadingResolverId == null,
                 onClick = {
                     onOpen()
-                    if (options.isEmpty()) onManage() else expanded = true
+                    if (options.isEmpty()) {
+                        if (hasResolverOnly) Hints.show(s.sourceManagerExtras.searchableRequiredHint)
+                        onManage()
+                    } else {
+                        expanded = true
+                    }
                 },
                 modifier = Modifier.width(if (inline) target else maxWidth).heightIn(min = 48.dp)
                     .semantics { contentDescription = s.musicSources + " · " + label },

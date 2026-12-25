@@ -233,8 +233,8 @@ internal object QinlyHttp {
     }
 
     /**
-     * IO 建连前 DNS 解析 IP 校验：拦截 DNS 重绑定或域名解析指向 127.0.0.1 / 10.x / 192.168.x / fc00::/7 等地址。
-     * 支持注入 [dnsResolver] 便于离线纯 JVM 单测。
+     * IO 建连前 DNS 解析 IP 校验：拦截解析指向 127.0.0.1 / 10.x / 192.168.x / fc00::/7 等私网地址；
+     * 解析与实际建连可能分离，仍存在 DNS 重绑定余留风险。支持注入 [dnsResolver] 便于离线纯 JVM 单测。
      */
     internal fun resolveAndValidateHost(
         host: String,

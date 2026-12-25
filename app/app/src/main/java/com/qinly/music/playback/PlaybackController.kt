@@ -2,9 +2,10 @@ package com.qinly.music.playback
 
 import android.content.Context
 import android.os.SystemClock
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
@@ -15,14 +16,10 @@ import com.qinly.music.data.Track
 import com.qinly.music.data.TrackSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * 全应用唯一的播放器持有者。
@@ -39,14 +36,17 @@ object PlaybackController {
     private val shuffle = ShuffleRound()
     private val fader = VolumeFadeController()
     private val checkpoint = PlaybackCheckpointTracker()
+    private val failureSkip = PlaybackFailureSkipPolicy()
     private var refreshedLink = false
+    private var appliedWakeMode = C.WAKE_MODE_LOCAL
+    private var audioFocusLost = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var ticker: Job? = null
-    private var resolveJob: Job? = null
-    private var artworkJob: Job? = null
-    private var specProbeJob: Job? = null
-    private var queueSaveJob: Job? = null
+    private val mediaLoader = PlaybackMediaLoader(scope)
     private var currentResolvedUri: String? = null
+
+    private val _transitioningForPlayback = MutableStateFlow(false)
+    internal val transitioningForPlayback: StateFlow<Boolean> = _transitioningForPlayback.asStateFlow()
+    internal val isTransitioningForPlayback: Boolean get() = _transitioningForPlayback.value
 
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -73,6 +73,30 @@ object PlaybackController {
         }
     }
 
+    internal fun canDirectPrepareSessionPlayer(): Boolean {
+        val current = _state.value; val p = player ?: return false
+        return current.error == null && !mediaLoader.isResolving &&
+            !PlaybackFailureSkipPolicy.shouldReloadOnResume(current.current?.id, p.currentMediaItem?.mediaId, mediaLoader.pendingResolveTrackId, false)
+    }
+
+    private fun clearPendingPlayback() {
+        mediaLoader.cancelResolve(); setTransitioning(false); failureSkip.resetStreak(); syncWakeMode(activePlayback = false)
+    }
+
+    private fun setTransitioning(active: Boolean) {
+        if (_transitioningForPlayback.value != active) _transitioningForPlayback.value = active
+    }
+
+    /** 按解析后实际媒体来源切换同一 ExoPlayer 实例的唤醒模式，绝不重建播放器或叠加常驻锁。 */
+    private fun syncWakeMode(activePlayback: Boolean) {
+        val p = player ?: return
+        val target = PlaybackWakeModePolicy.resolveWakeMode(currentResolvedUri, _state.value.current?.source, activePlayback)
+        if (appliedWakeMode != target) {
+            appliedWakeMode = target
+            p.setWakeMode(target)
+        }
+    }
+
     @androidx.annotation.OptIn(UnstableApi::class)
     internal fun init(context: Context): ExoPlayer {
         player?.let { return it }
@@ -81,26 +105,13 @@ object PlaybackController {
         Downloader.cleanupStalePartsAsync(app)
         AudioEffectsEngine.init(app)
         replayGain.attach(app)
-        val p = ExoPlayer.Builder(app, PlaybackSessionHelper.createAudioRenderersFactory(app, replayGain.processor))
-            .setMediaSourceFactory(playbackMediaFactory(app))
-            .setHandleAudioBecomingNoisy(true) // 拔出有线耳机或断开蓝牙时自动暂停，防止意外外放
-            .setWakeMode(androidx.media3.common.C.WAKE_MODE_LOCAL) // 防止国产 ROM 最小化或息屏后挂起播放与歌词同步
-            .build().apply {
-                setAudioAttributes(
-                    androidx.media3.common.AudioAttributes.Builder()
-                        .setUsage(androidx.media3.common.C.USAGE_MEDIA)
-                        .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MUSIC)
-                        .build(),
-                    true,
-                )
-                addListener(playerListener())
-            }
+        appliedWakeMode = C.WAKE_MODE_LOCAL
+        val p = PlaybackSessionHelper.buildExoPlayer(app, replayGain.processor, playerListener())
         player = p
         AudioEffectsEngine.attachToSession(p.audioSessionId)
         AudioRouteMonitor.start(app)
         val savedMode = AppPrefs.readMode(app)
-        val mode = PlayMode.entries.firstOrNull { it.name == savedMode } ?: PlayMode.Sequential
-        _state.value = PlaybackState(mode = mode)
+        _state.value = PlaybackState(mode = PlayMode.entries.firstOrNull { it.name == savedMode } ?: PlayMode.Sequential)
         applyRepeatMode()
         return p
     }
@@ -113,6 +124,10 @@ object PlaybackController {
             if (isPlaying) {
                 val track = _state.value.current
                 if (track != null && player?.currentMediaItem?.mediaId == track.id) {
+                    // 曲目实际起播成功后才清零连败窗口并退出过渡态，避免准备阶段误清零。
+                    setTransitioning(false)
+                    failureSkip.onPlaybackStarted(failureSkip.currentAttempt)
+                    syncWakeMode(activePlayback = true)
                     appContext?.let { RecentTracks.record(it, track) }
                 }
                 AudioRouteMonitor.refresh()
@@ -120,6 +135,7 @@ object PlaybackController {
             } else {
                 stopTicker()
                 updateSystemLyric(null)
+                if (!isTransitioningForPlayback) syncWakeMode(activePlayback = false)
             }
         }
 
@@ -127,11 +143,7 @@ object PlaybackController {
             AudioEffectsEngine.attachToSession(audioSessionId)
         }
 
-        override fun onPositionDiscontinuity(
-            oldPosition: Player.PositionInfo,
-            newPosition: Player.PositionInfo,
-            reason: Int,
-        ) {
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) updatePosition()
         }
 
@@ -150,12 +162,15 @@ object PlaybackController {
                     if (!_state.value.lyricsMetadataReady) {
                         _state.value = _state.value.copy(lyricsMetadataReady = true)
                     }
+                    if (p.playWhenReady) syncWakeMode(activePlayback = true)
                     syncGaplessNext()
                 }
                 Player.STATE_ENDED -> {
                     if (shouldContinue() && advance(1)) return
+                    setTransitioning(false)
                     updatePosition()
                     pause()
+                    syncWakeMode(activePlayback = false)
                     persist()
                 }
                 else -> Unit
@@ -163,24 +178,28 @@ object PlaybackController {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
-                AudioRouteMonitor.onNoisyPause()
+            if (playWhenReady) {
+                audioFocusLost = false
+                return
             }
-            if (!playWhenReady) { updatePosition(); persist() }
+            if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) audioFocusLost = true
+            if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) AudioRouteMonitor.onNoisyPause()
+            if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ||
+                reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+            ) {
+                // 外部暂停、失焦或拔耳机立即取消残余微淡入/淡出并复原音量，防止下次恢复静音或迟到暂停。
+                stopFade()
+                clearPendingPlayback()
+            }
+            updatePosition()
+            persist()
         }
 
-        override fun onPlayerError(error: PlaybackException) {
-            val p = player ?: return
-            val track = _state.value.current ?: return
-            if (p.currentMediaItem?.mediaId != track.id) return
-            clearPreloadedNext()
-            if (PlaybackSessionHelper.shouldRefreshLink(track, error, refreshedLink)) {
-                refreshedLink = true
-                loadCurrent(shouldContinue(), p.currentPosition, refresh = true)
-            } else {
-                playbackFailed(error.errorCodeName)
-            }
-        }
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) =
+            syncSpeedFromSession(playbackParameters.speed)
+
+        override fun onPlayerError(error: PlaybackException) = handlePlayerError(error)
 
         override fun onTracksChanged(tracks: Tracks) {
             val p = player ?: return
@@ -193,22 +212,46 @@ object PlaybackController {
             )
             replayGain.onTracksMetadata(track.id, tracks, currentResolvedUri ?: track.uri)
             if (extractedSpec?.bitrateBps == null && extractedSpec?.bitDepth == null) {
-                probeLocalSpecFallback(track, extractedSpec)
+                mediaLoader.probeLocalSpecFallback(appContext, track, extractedSpec, { _state.value.current?.id == it }) { merged ->
+                    _state.value = _state.value.copy(audioSpec = merged)
+                }
             }
         }
     }
 
-    /** 若解码器 Format 未提供码率，对本地音频用 MediaMetadataRetriever 补齐真实比特率。 */
-    private fun probeLocalSpecFallback(track: Track, currentSpec: AudioSpec?) {
-        val ctx = appContext ?: return
-        val uriString = track.uri ?: return
-        specProbeJob?.cancel()
-        specProbeJob = scope.launch {
-            val probedBitrate = withContext(Dispatchers.IO) { PlaybackSessionHelper.probeLocalBitrate(ctx, uriString) }
-                ?: return@launch
-            if (_state.value.current?.id != track.id) return@launch
-            val merged = (currentSpec ?: AudioSpec()).copy(bitrateBps = probedBitrate)
-            if (merged.badgeText() != null) _state.value = _state.value.copy(audioSpec = merged)
+    private fun handlePlayerError(error: PlaybackException) {
+        val p = player ?: return
+        val s = _state.value
+        val curIdx = p.currentMediaItemIndex
+        val prevId = if (curIdx > 0 && curIdx - 1 < p.mediaItemCount) p.getMediaItemAt(curIdx - 1).mediaId else null
+        val plannedNextId = GaplessQueuePlanner.predictNext(
+            s.queue, s.index, s.mode, if (s.mode == PlayMode.Shuffle) shuffle.peekNext() else null, SleepTimer.isDue, fader.pausePending,
+        )?.track?.id
+        val awaiting = mediaLoader.isResolving && mediaLoader.pendingResolveTrackId == s.current?.id
+        when (val target = PlaybackFailureSkipPolicy.resolveErrorTarget(
+            s.current?.id, p.currentMediaItem?.mediaId, curIdx, prevId, plannedNextId, awaiting, shouldContinue() && !audioFocusLost,
+        )) {
+            PlaybackFailureSkipPolicy.ErrorTarget.StaleIgnore -> return
+            is PlaybackFailureSkipPolicy.ErrorTarget.PreloadedNext -> {
+                // 预载下一首提前切入失败时对齐至该曲目再交由统一跳过策略，防止后台无缝连播卡死。
+                clearPreloadedNext()
+                val badIdx = s.queue.indexOfFirst { it.id == target.trackId }.takeIf { it in s.queue.indices } ?: return
+                if (s.mode == PlayMode.Shuffle) shuffle.select(target.trackId)
+                _state.value = withShufflePreview(s.copy(index = badIdx))
+                val badTrack = s.queue[badIdx]
+                val uri = badTrack.uri ?: gapless.peekResolvedUri(badTrack.id)
+                handleTrackFailure(failureSkip.beginAttempt(false), error.errorCodeName, PlaybackSessionHelper.classifyPlayerFailure(appContext, error, uri, badTrack, shouldContinue(), audioFocusLost))
+            }
+            PlaybackFailureSkipPolicy.ErrorTarget.CurrentTrack -> {
+                val track = s.current ?: return
+                clearPreloadedNext()
+                if (PlaybackSessionHelper.shouldRefreshLink(track, error, refreshedLink)) {
+                    refreshedLink = true
+                    loadCurrent(shouldContinue(), p.currentPosition, refresh = true, resetFailureStreak = false)
+                    return
+                }
+                handleTrackFailure(failureSkip.currentAttempt, error.errorCodeName, PlaybackSessionHelper.classifyPlayerFailure(appContext, error, currentResolvedUri, track, shouldContinue(), audioFocusLost))
+            }
         }
     }
 
@@ -232,38 +275,17 @@ object PlaybackController {
 
     fun persist(queueChanged: Boolean = false) {
         val ctx = appContext ?: return
-        val s = _state.value
-        val writeQueue = queueChanged || queueSaveJob != null
-        queueSaveJob?.cancel()
-        queueSaveJob = null
-        val posMs = player?.takeIf { it.currentMediaItem?.mediaId == s.current?.id }?.currentPosition
-            ?: _position.value.positionFor(s.current?.id).takeIf { it > 0L }
-            ?: s.positionMs
-        AppPrefs.savePlayback(
-            ctx = ctx,
-            current = s.current,
-            queue = s.queue.takeIf { writeQueue },
-            mode = s.mode.name,
-            positionMs = posMs,
-        )
-        checkpoint.onPersisted(s.current?.id, posMs, SystemClock.elapsedRealtime())
+        val writeQueue = queueChanged || mediaLoader.hasPendingQueueSave
+        mediaLoader.cancelQueueSave()
+        PlaybackSessionHelper.persistSnapshot(ctx, _state.value, player, _position.value, writeQueue, checkpoint)
     }
 
     fun play(track: Track, queue: List<Track>) {
-        if (player == null) {
-            pendingAction = { play(track, queue) }
-            return
-        }
-        val idx = queue.indexOfFirst { it.id == track.id }
-        if (idx < 0) return
-        if (_state.value.queue == queue) {
-            playAt(idx)
-            return
-        }
+        if (player == null) { pendingAction = { play(track, queue) }; return }
+        val idx = queue.indexOfFirst { it.id == track.id }.takeIf { it >= 0 } ?: return
+        if (_state.value.queue == queue) { playAt(idx); return }
         _state.value = _state.value.copy(queue = queue, index = idx)
-        resetShuffle()
-        loadCurrent(play = true)
-        persist(queueChanged = true)
+        resetShuffle(); loadCurrent(play = true); persist(queueChanged = true)
     }
 
     fun playNext(track: Track): Boolean {
@@ -272,15 +294,13 @@ object PlaybackController {
         if (before.current?.id == track.id) return false
         if (before.hasQueue) {
             val (queue, index, existed) = PlaybackSessionHelper.insertPlayNext(before.queue, before.index, track)
-            if (before.mode == PlayMode.Shuffle) shuffle.queueNext(track.id)
-            else if (!existed) shuffle.append(track.id)
+            if (before.mode == PlayMode.Shuffle) shuffle.queueNext(track.id) else if (!existed) shuffle.append(track.id)
             _state.value = withShufflePreview(before.copy(queue = queue, index = index))
             syncGaplessNext()
         } else {
             activePlayer.pause()
             _state.value = before.copy(queue = listOf(track), index = 0)
-            resetShuffle()
-            loadCurrent(play = false)
+            resetShuffle(); loadCurrent(play = false)
         }
         persist(queueChanged = true)
         return true
@@ -288,29 +308,16 @@ object PlaybackController {
 
     fun playShuffled(queue: List<Track>) {
         if (queue.isEmpty()) return
-        if (player == null) {
-            pendingAction = { playShuffled(queue) }
-            return
-        }
-        val index = queue.indices.random()
-        _state.value = _state.value.copy(mode = PlayMode.Shuffle, queue = queue, index = index)
-        applyRepeatMode()
-        resetShuffle()
-        loadCurrent(play = true)
-        persist(queueChanged = true)
+        if (player == null) { pendingAction = { playShuffled(queue) }; return }
+        _state.value = _state.value.copy(mode = PlayMode.Shuffle, queue = queue, index = queue.indices.random())
+        applyRepeatMode(); resetShuffle(); loadCurrent(play = true); persist(queueChanged = true)
     }
 
     fun playSequential(queue: List<Track>) {
         val first = queue.firstOrNull() ?: return
-        if (player == null) {
-            pendingAction = { playSequential(queue) }
-            return
-        }
+        if (player == null) { pendingAction = { playSequential(queue) }; return }
         _state.value = _state.value.copy(mode = PlayMode.Sequential)
-        applyRepeatMode()
-        resetShuffle()
-        play(first, queue)
-        persist()
+        applyRepeatMode(); resetShuffle(); play(first, queue); persist()
     }
 
     fun toggle() {
@@ -328,21 +335,30 @@ object PlaybackController {
         val p = player ?: return
         val current = _state.value
         if (!current.hasQueue) return
+        audioFocusLost = false
+        failureSkip.resetStreak()
         val resumePos = PlaybackSessionHelper.effectiveResumePositionMs(current.current?.id, current.positionMs, _position.value)
         if (current.error != null) {
             loadCurrent(play = true, positionMs = resumePos, refresh = true)
             return
         }
-        if (p.currentMediaItem?.mediaId != current.current?.id && resolveJob?.isActive != true) {
-            loadCurrent(play = true, positionMs = resumePos)
+        val needsLoad = PlaybackFailureSkipPolicy.shouldReloadOnResume(
+            current.current?.id, p.currentMediaItem?.mediaId, mediaLoader.pendingResolveTrackId, mediaLoader.isResolving,
+        )
+        if (needsLoad) { loadCurrent(play = true, positionMs = resumePos); return }
+        if (mediaLoader.isResolving) {
+            // 正在异步解析目标新曲时仅恢复待播意图，绝不 prepare() 时间线里残留的旧曲。
+            setTransitioning(true); p.playWhenReady = true; syncWakeMode(true)
             return
         }
-        if (resolveJob?.isActive == true) {
-            p.play()
+        // 重复 play/setPlayWhenReady(true) 幂等：已在正常出声播放且无待淡出时不重走微淡入，不影响取消淡出与重试。
+        if (p.isPlaying && !fader.pausePending && p.playbackState == Player.STATE_READY) {
+            syncWakeMode(activePlayback = true)
             return
         }
         if (p.playbackState == Player.STATE_ENDED) p.seekTo(0)
         if (p.playbackState == Player.STATE_IDLE) p.prepare()
+        syncWakeMode(activePlayback = true)
         playWithOptionalFade(p)
         syncGaplessNext()
     }
@@ -399,13 +415,8 @@ object PlaybackController {
         _state.value = withShufflePreview(s)
     }
 
-    private fun withShufflePreview(state: PlaybackState): PlaybackState {
-        val isShuffle = state.mode == PlayMode.Shuffle
-        return state.copy(
-            shuffleOrder = if (isShuffle) shuffle.playbackOrder else emptyList(),
-            nextShuffleId = if (isShuffle) shuffle.peekNext() else null,
-        )
-    }
+    private fun withShufflePreview(state: PlaybackState): PlaybackState =
+        PlaybackSessionHelper.withShufflePreview(state, shuffle)
 
     private fun advance(delta: Int): Boolean {
         val s = _state.value
@@ -427,17 +438,14 @@ object PlaybackController {
         persist()
     }
 
-    private fun loadCurrent(play: Boolean, positionMs: Long = 0L, refresh: Boolean = false) {
+    private fun loadCurrent(play: Boolean, positionMs: Long = 0L, refresh: Boolean = false, resetFailureStreak: Boolean = true) {
         val p = player ?: return
         val s = _state.value
         val track = s.current ?: return
-        stopFade()
-        updateSystemLyric(null)
-        refreshedLink = refresh
-        gapless.clearPreloaded(null)
-        resolveJob?.cancel()
-        artworkJob?.cancel()
-        specProbeJob?.cancel()
+        stopFade(); updateSystemLyric(null); refreshedLink = refresh
+        if (play) audioFocusLost = false
+        val attemptId = failureSkip.beginAttempt(resetStreak = resetFailureStreak && !refresh)
+        gapless.clearPreloaded(null); mediaLoader.cancelAll()
         val initialUri = track.uri
         currentResolvedUri = initialUri
         val rgResult = replayGain.onTrackActivated(track.id, initialUri)
@@ -446,32 +454,71 @@ object PlaybackController {
             embeddedLyrics = null, lyricsMetadataReady = false, audioSpec = null, replayGain = rgResult,
         )
         _position.value = PlaybackPosition(track.id, positionMs, track.durationMs, canSeek = false)
-        p.pause()
         val known = track.uri
         if (known != null || track.source == TrackSource.Local) {
-            loadWith(known, positionMs)
-            if (play && _state.value.error == null) playWithOptionalFade(p)
+            if (!play) p.pause()
+            setTransitioning(play); syncWakeMode(activePlayback = play)
+            val loaded = loadWith(known, positionMs, attemptId, playIntent = play)
+            // 仅在目标曲目真实装入且仍是本次尝试时才起播；若缺 URI 已触发跳过/停播，绝不误播旧项。
+            if (loaded && play && attemptId == failureSkip.currentAttempt && _state.value.error == null) {
+                playWithOptionalFade(p)
+            } else if (!play) {
+                setTransitioning(false)
+            }
             return
         }
-        p.clearMediaItems()
-        p.playWhenReady = play
-        if (!play) return
-        resolveJob = scope.launch {
-            val ctx = appContext ?: return@launch
-            // 优先使用本机已下载或本地曲库同录音音频零流量秒播，彻底杜绝「列表已打钩却因在线直链失效播不了」。
-            val localUri = if (!refresh) Downloader.resolveLocalPlayableUri(ctx, track) else null
-            if (_state.value.current?.id != track.id) return@launch
-            val uri = localUri ?: OnlineMusicSources.playUrl(ctx, track, refresh)
-            if (_state.value.current?.id != track.id) return@launch
+        if (!play) {
+            mediaLoader.clearPendingResolve(); setTransitioning(false); p.pause(); p.clearMediaItems(); syncWakeMode(activePlayback = false)
+            return
+        }
+        val ctx = appContext ?: return
+        // 先标记过渡态再调 p.stop()，避免 stop 同步触发 STATE_IDLE 瞬间误撤后台前台会话。
+        setTransitioning(true); syncWakeMode(activePlayback = true)
+        mediaLoader.prepareOnlineTransition(p, track.id)
+        mediaLoader.launchResolve(
+            ctx, track, refresh,
+            isStillValid = { attemptId == failureSkip.currentAttempt && _state.value.current?.id == track.id },
+        ) { uri, localUri ->
             if (uri == null) {
-                playbackFailed("NO_PLAY_URL")
-                return@launch
+                handleTrackFailure(attemptId, "NO_PLAY_URL", PlaybackSessionHelper.classifyResolveFailure(ctx, false, shouldContinue(), audioFocusLost))
+                return@launchResolve
             }
-            if (localUri != null) {
-                currentResolvedUri = localUri
-                replayGain.onTrackActivated(track.id, localUri)
+            if (!shouldContinue() || audioFocusLost) {
+                setTransitioning(false); syncWakeMode(activePlayback = false)
+                return@launchResolve
             }
-            loadWith(uri, positionMs)
+            currentResolvedUri = uri
+            if (localUri != null) replayGain.onTrackActivated(track.id, localUri)
+            syncWakeMode(activePlayback = true)
+            loadWith(uri, positionMs, attemptId, playIntent = true)
+        }
+    }
+
+    /** 统一处理单曲终态失败：按策略决定静默跳至下一首或仅上报一次终态错误。 */
+    private fun handleTrackFailure(
+        attemptId: Long,
+        reason: String,
+        kind: PlaybackFailureSkipPolicy.FailureKind,
+        wantsPlaybackOverride: Boolean? = null,
+    ) {
+        val s = _state.value
+        val nextShuffle = if (s.mode == PlayMode.Shuffle) {
+            PlaybackFailureSkipPolicy.peekShuffleNextInRound(shuffle.playbackOrder, s.current?.id)
+        } else null
+        val wantsPlayback = (wantsPlaybackOverride ?: shouldContinue()) && !audioFocusLost
+        when (val decision = failureSkip.onTerminalFailure(
+            attemptId, reason, kind, s.queue, s.index, s.mode, nextShuffle, wantsPlayback,
+        )) {
+            PlaybackFailureSkipPolicy.Decision.Ignore -> Unit
+            is PlaybackFailureSkipPolicy.Decision.SkipTo -> {
+                if (decision.advanceShuffle) {
+                    if (shuffle.next() != decision.targetTrackId) shuffle.select(decision.targetTrackId)
+                }
+                _state.value = withShufflePreview(s.copy(index = decision.targetIndex, error = null))
+                loadCurrent(play = true, resetFailureStreak = false)
+                persist()
+            }
+            is PlaybackFailureSkipPolicy.Decision.Stop -> playbackFailed(decision.reason)
         }
     }
 
@@ -484,91 +531,80 @@ object PlaybackController {
 
     private fun syncGaplessNext() {
         val s = _state.value
-        gapless.syncNext(
-            context = appContext,
-            player = player,
-            state = s,
-            nextShuffleId = if (s.mode == PlayMode.Shuffle) shuffle.peekNext() else null,
-            sleepDue = SleepTimer.isDue,
-            pausePending = fader.pausePending,
-            isCurrentStillValid = { p, trackId -> player === p && _state.value.current?.id == trackId },
-        )
+        gapless.syncNext(appContext, player, s, if (s.mode == PlayMode.Shuffle) shuffle.peekNext() else null, SleepTimer.isDue, fader.pausePending) { p, id ->
+            player === p && _state.value.current?.id == id
+        }
     }
 
     /** 处理 ExoPlayer 原生无缝自动衔接：同步索引、随机游标、封面、ReplayGain 与落盘，不触发微淡入。 */
     private fun handleGaplessAutoTransition(newMediaId: String?) {
         val p = player ?: return
         val s = _state.value
-        val result = GaplessQueuePlanner.resolveAutoTransition(
-            queue = s.queue,
-            currentIndex = s.index,
-            mode = s.mode,
-            expectedShuffleNextId = if (s.mode == PlayMode.Shuffle) shuffle.peekNext() else null,
-            newMediaId = newMediaId,
-            sleepDue = SleepTimer.isDue,
-            pausePending = fader.pausePending,
-        )
-        when (result) {
+        when (val result = GaplessQueuePlanner.resolveAutoTransition(
+            s.queue, s.index, s.mode, if (s.mode == PlayMode.Shuffle) shuffle.peekNext() else null,
+            newMediaId, SleepTimer.isDue, fader.pausePending,
+        )) {
             GaplessQueuePlanner.AutoTransitionResult.AbortAndPause -> {
-                clearPreloadedNext()
-                stopFade()
-                p.pause()
-                persist()
+                clearPreloadedNext(); stopFade(); setTransitioning(false); p.pause(); syncWakeMode(false); persist()
             }
             GaplessQueuePlanner.AutoTransitionResult.Ignore -> Unit
             is GaplessQueuePlanner.AutoTransitionResult.AdvanceTo -> {
-                if (result.advanceShuffle) shuffle.next()
-                else if (result.syncShuffleToId != null) shuffle.select(result.syncShuffleToId)
-                gapless.trimPlayedPrefix(p)
-                resolveJob?.cancel()
-                artworkJob?.cancel()
-                specProbeJob?.cancel()
-                refreshedLink = false
+                if (result.advanceShuffle) shuffle.next() else if (result.syncShuffleToId != null) shuffle.select(result.syncShuffleToId)
+                gapless.trimPlayedPrefix(p); mediaLoader.cancelAll(); mediaLoader.clearPendingResolve(); refreshedLink = false
+                val attemptId = failureSkip.beginAttempt(resetStreak = true)
                 updateSystemLyric(null)
                 val nextTrack = result.track
                 val resolvedUri = nextTrack.uri ?: gapless.peekResolvedUri(nextTrack.id)
                 currentResolvedUri = resolvedUri
+                syncWakeMode(activePlayback = shouldContinue())
                 val rgResult = replayGain.onTrackActivated(nextTrack.id, resolvedUri)
                 val (nextState, nextPos) = gapless.buildTransitionSnapshots(p, s, result.index, nextTrack, rgResult)
                 _state.value = withShufflePreview(nextState)
                 _position.value = nextPos
                 appContext?.let { ctx ->
-                    if (p.isPlaying) RecentTracks.record(ctx, nextTrack)
+                    if (p.isPlaying) { setTransitioning(false); failureSkip.onPlaybackStarted(attemptId); RecentTracks.record(ctx, nextTrack) }
                     if (peekSessionArtwork(ctx, nextTrack) == null) publishArtwork(nextTrack)
                 }
-                persist()
-                syncGaplessNext()
+                persist(); syncGaplessNext()
             }
         }
     }
 
-    private fun loadWith(localUri: String?, positionMs: Long) {
-        val p = player ?: return
-        val track = _state.value.current ?: return
+    private fun loadWith(localUri: String?, positionMs: Long, attemptId: Long, playIntent: Boolean): Boolean {
+        val p = player ?: return false
+        val track = _state.value.current ?: return false
         if (localUri == null) {
-            p.clearMediaItems()
-            playbackFailed("NO_MEDIA_URI")
-            return
+            // 首次点播缺 URI 本地曲目时以显式 playIntent 判定播放意图，并先 stop 旧曲防后续误重播。
+            p.stop()
+            val activeIntent = playIntent && !fader.pausePending && !SleepTimer.isDue
+            val kind = PlaybackSessionHelper.classifyResolveFailure(appContext, track.source == TrackSource.Local, activeIntent, audioFocusLost)
+            handleTrackFailure(attemptId, "NO_MEDIA_URI", kind, wantsPlaybackOverride = activeIntent)
+            return false
         }
         val cached = appContext?.let { peekSessionArtwork(it, track) }
+        mediaLoader.clearPendingResolve()
         p.setMediaItem(track.toMediaItem(appContext, localUri, cached?.bytes), positionMs)
         p.prepare()
         if (cached == null) publishArtwork(track)
+        return true
     }
 
     private fun publishArtwork(track: Track) {
-        val context = appContext ?: return
-        val p = player ?: return
-        artworkJob?.cancel()
-        artworkJob = scope.launch {
-            val artwork = loadSessionArtwork(context, track)
-            val item = p.currentMediaItem ?: return@launch
-            if (player !== p || item.mediaId != track.id || _state.value.current?.id != track.id) return@launch
-            val metadata = item.mediaMetadata.buildUpon()
-                .setArtworkData(artwork.bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .build()
-            p.replaceMediaItem(p.currentMediaItemIndex, item.buildUpon().setMediaMetadata(metadata).build())
+        mediaLoader.publishArtwork(appContext, player, track) { p, id ->
+            player === p && _state.value.current?.id == id
         }
+    }
+
+    /** 本地曲库重扫后静默同步队列与当前曲目元信息（含专辑名），绝不中断播放或重置进度。 */
+    fun syncLocalMetadata(freshTracks: List<Track>) {
+        val before = _state.value
+        val (synced, changed) = PlaybackSessionHelper.syncQueueMetadata(before.queue, freshTracks)
+        if (!changed) return
+        val prevCurrent = before.current
+        _state.value = before.copy(queue = synced)
+        val nextCurrent = _state.value.current
+        if (nextCurrent != null && nextCurrent != prevCurrent) refreshMetadata(nextCurrent.id)
+        persist(queueChanged = true)
     }
 
     fun refreshMetadata(trackId: String) {
@@ -576,31 +612,37 @@ object PlaybackController {
         val current = _state.value.current ?: return
         val item = p.currentMediaItem ?: return
         if (current.id == trackId && item.mediaId == trackId) {
-            val rebuilt = current.toMediaItem(appContext, item.localConfiguration?.uri?.toString()).mediaMetadata
-            val preserved = rebuilt.buildUpon()
-                .setArtworkData(item.mediaMetadata.artworkData, item.mediaMetadata.artworkDataType)
-                .build()
-            p.replaceMediaItem(p.currentMediaItemIndex, item.buildUpon().setMediaMetadata(preserved).build())
+            p.replaceMediaItem(p.currentMediaItemIndex, PlaybackSessionHelper.rebuildItemPreservingArtwork(appContext, current, item))
             publishArtwork(current)
         }
     }
 
     fun setSpeed(value: Float) {
+        if (!value.isFinite() || value <= 0f) return
         val p = player ?: return
-        p.setPlaybackSpeed(value)
-        _state.value = _state.value.copy(speed = value)
+        p.setPlaybackSpeed(value); syncSpeedFromSession(p.playbackParameters.speed)
+    }
+
+    internal fun syncSpeedFromSession(value: Float) {
+        if (value.isFinite() && value > 0f && _state.value.speed != value) _state.value = _state.value.copy(speed = value)
     }
 
     fun pause() {
         val p = player ?: return
-        val useFade = appContext?.let(AppPrefs::microFade) == true
-        if (useFade && p.isPlaying) {
-            clearPreloadedNext()
-            fader.microFadeOutAndPause(scope, p)
+        clearPendingPlayback()
+        // 快速连按暂停：若已处于 150ms 微淡出尾声则立刻取消淡出并落停，避免弹回满音量重启淡出。
+        if (appContext?.let(AppPrefs::microFade) == true && p.isPlaying && !fader.pausePending) {
+            clearPreloadedNext(); fader.microFadeOutAndPause(scope, p)
         } else {
-            stopFade()
-            p.pause()
+            stopFade(); p.pause()
         }
+    }
+
+    /** 响应外部/系统媒体控制器的停止命令：绕过微淡出立即落停、清理待播状态，同时保留队列与原位恢复能力。 */
+    internal fun stopFromSession() {
+        val p = player ?: return
+        clearPreloadedNext(); stopFade(); clearPendingPlayback()
+        p.pause(); updatePosition(); persist()
     }
 
     suspend fun fadeOutAndPause() {
@@ -609,8 +651,11 @@ object PlaybackController {
         if (p.isPlaying && !fader.pausePending) fader.fadeOutAndPause(p)
         // 切歌、刷新流地址可中断音量动画，不能撤回已到期的暂停。取消定时器时协程直接退出。
         if (player === p && SleepTimer.isDue) {
+            setTransitioning(false)
+            failureSkip.resetStreak()
             stopFade()
             p.pause()
+            syncWakeMode(activePlayback = false)
         }
     }
 
@@ -629,12 +674,7 @@ object PlaybackController {
         _state.value = s.copy(queue = moved.first, index = moved.second)
         syncGaplessNext()
         // 快速拖动时每次交换立即更新 UI，停下 350ms 后只写最终顺序。暂停、退后台和销毁先刷新。
-        queueSaveJob?.cancel()
-        queueSaveJob = scope.launch {
-            delay(350)
-            queueSaveJob = null
-            persist(queueChanged = true)
-        }
+        mediaLoader.scheduleQueueSave(350L) { persist(queueChanged = true) }
         return true
     }
 
@@ -651,17 +691,12 @@ object PlaybackController {
         val after = _state.value
         return undo@{
             val now = _state.value
-            if (player !== p || now.queue !== after.queue || now.mode != after.mode ||
-                now.current?.id != after.current?.id || now.shuffleOrder != after.shuffleOrder
-            ) return@undo
+            if (player !== p || !PlaybackSessionHelper.canUndoQueueRemoval(now, after)) return@undo
             shuffle.restore(previousRound)
             _state.value = withShufflePreview(now.copy(queue = before.queue, index = before.index))
             if (before.current?.id == id) {
-                val resume = if (after.hasQueue) shouldContinue() else wasPlaying && !SleepTimer.isDue
-                loadCurrent(play = resume, positionMs = previousPosition)
-            } else {
-                syncGaplessNext()
-            }
+                loadCurrent(play = if (after.hasQueue) shouldContinue() else wasPlaying && !SleepTimer.isDue, positionMs = previousPosition)
+            } else syncGaplessNext()
             persist(queueChanged = true)
         }
     }
@@ -686,18 +721,12 @@ object PlaybackController {
         val (remaining, newIndex) = PlaybackSessionHelper.removeFromQueue(s.queue, s.index, ids, replacementId)
         if (remaining.size == s.queue.size) return
         if (remaining.isEmpty()) {
-            gapless.reset()
-            resolveJob?.cancel()
-            artworkJob?.cancel()
-            stopFade()
-            currentResolvedUri = null
-            replayGain.onTrackActivated(null, null)
-            checkpoint.reset()
+            gapless.reset(); mediaLoader.cancelAll(); mediaLoader.clearPendingResolve(); stopFade()
+            setTransitioning(false); failureSkip.resetStreak(); currentResolvedUri = null
+            replayGain.onTrackActivated(null, null); checkpoint.reset()
             _state.value = PlaybackState(mode = s.mode, speed = s.speed)
             _position.value = PlaybackPosition()
-            p.pause()
-            p.clearMediaItems()
-            persist(queueChanged = true)
+            p.pause(); p.clearMediaItems(); syncWakeMode(false); persist(queueChanged = true)
             return
         }
         if (wasCurrent && s.mode == PlayMode.Shuffle) shuffle.select(remaining[newIndex].id)
@@ -728,71 +757,39 @@ object PlaybackController {
     }
 
     private fun playbackFailed(reason: String) {
+        mediaLoader.cancelResolve()
+        setTransitioning(false)
         _state.value = _state.value.copy(error = reason, canSeek = false)
         stopFade()
         player?.pause()
+        syncWakeMode(activePlayback = false)
     }
 
     private fun updatePosition() {
         val p = player ?: return
         val s = _state.value
-        val currentId = s.current?.id ?: return
-        if (currentId != p.currentMediaItem?.mediaId || !s.hasQueue) return
-        val pos = p.currentPosition.coerceAtLeast(0L)
-        val duration = p.duration.coerceAtLeast(0L)
-        val canSeek = s.error == null && duration > 0 && p.isCurrentMediaItemSeekable &&
-            (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_ENDED)
-        _position.value = PlaybackPosition(
-            trackId = currentId,
-            positionMs = pos,
-            durationMs = duration,
-            canSeek = canSeek,
-        )
+        val snap = PlaybackSessionHelper.samplePosition(p, s) ?: return
+        _position.value = snap
         // 仅在总时长或可拖动能力变更时更新低频主状态，常规 100ms 进位不触发顶层 UI 重组。
-        if (s.durationMs != duration || s.canSeek != canSeek) {
-            _state.value = s.copy(durationMs = duration, canSeek = canSeek)
+        if (s.durationMs != snap.durationMs || s.canSeek != snap.canSeek) {
+            _state.value = s.copy(durationMs = snap.durationMs, canSeek = snap.canSeek)
         }
         // 播放中每 20 秒执行一次轻量标量检查点落盘，进程被杀重启后位置误差 ≤ 20s。
-        if (checkpoint.shouldCheckpoint(p.isPlaying, currentId, pos, SystemClock.elapsedRealtime())) {
-            appContext?.let { AppPrefs.savePlaybackPosition(it, currentId, pos) }
+        if (checkpoint.shouldCheckpoint(p.isPlaying, snap.trackId, snap.positionMs, SystemClock.elapsedRealtime())) {
+            appContext?.let { AppPrefs.savePlaybackPosition(it, snap.trackId!!, snap.positionMs) }
         }
     }
 
-    private fun startTicker() {
-        if (ticker?.isActive == true) return
-        ticker = scope.launch {
-            while (true) {
-                updatePosition()
-                delay(TICK_MS)
-            }
-        }
-    }
+    private fun startTicker() = mediaLoader.startTicker(TICK_MS, ::updatePosition)
 
-    private fun stopTicker() {
-        ticker?.cancel()
-        ticker = null
-    }
+    private fun stopTicker() = mediaLoader.stopTicker()
 
     fun release() {
-        queueSaveJob?.cancel()
-        queueSaveJob = null
-        gapless.reset()
-        resolveJob?.cancel()
-        artworkJob?.cancel()
-        specProbeJob?.cancel()
-        currentResolvedUri = null
-        checkpoint.reset()
-        pendingAction = null
-        restored = false
-        updateSystemLyric(null)
-        shuffle.reset(emptyList(), null)
-        stopFade()
-        stopTicker()
-        SleepTimer.cancel()
-        replayGain.release()
-        AudioEffectsEngine.release()
-        AudioRouteMonitor.stop()
-        player?.release()
-        player = null
+        mediaLoader.cancelQueueSave(); gapless.reset(); mediaLoader.cancelAll(); mediaLoader.clearPendingResolve()
+        setTransitioning(false); failureSkip.resetStreak(); audioFocusLost = false
+        currentResolvedUri = null; checkpoint.reset(); pendingAction = null; restored = false
+        updateSystemLyric(null); shuffle.reset(emptyList(), null); stopFade(); stopTicker()
+        SleepTimer.cancel(); replayGain.release(); AudioEffectsEngine.release(); AudioRouteMonitor.stop()
+        syncWakeMode(activePlayback = false); player?.release(); player = null
     }
 }

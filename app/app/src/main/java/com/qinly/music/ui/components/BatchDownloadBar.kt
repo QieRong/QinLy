@@ -128,6 +128,9 @@ internal fun OnlineTrackDownloadAction(
                 )
             }
         }
+        phase == Downloader.Phase.Paused && !owned -> {
+            IconAction(Lucide.Play, palette, s.downloadCenter.resumeDownload, tint = palette.accent, onClick = onRetry)
+        }
         phase == Downloader.Phase.Failed && !owned -> {
             IconAction(Lucide.RotateCw, palette, s.retry, tint = palette.accent, onClick = onRetry)
         }

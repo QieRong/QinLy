@@ -69,7 +69,7 @@ class BackupManagerTest {
         assertEquals(BackupParseResult.InvalidFormat, BackupManager.decode("{broken json"))
 
         // 未来 schemaVersion 返回 UnsupportedVersion
-        val future = encoded.replace("\"schemaVersion\": 1", "\"schemaVersion\": 99")
+        val future = encoded.replace("\"schemaVersion\": ${BackupManager.CURRENT_SCHEMA_VERSION}", "\"schemaVersion\": 99")
         assertEquals(BackupParseResult.UnsupportedVersion(99), BackupManager.decode(future))
     }
 
@@ -158,7 +158,9 @@ class BackupManagerTest {
             assertTrue("Expected non-blank version history title for $lang", title.isNotBlank())
             val notes = VersionHistoryData.notesFor(lang)
             assertTrue("Expected non-empty version history for $lang", notes.isNotEmpty())
-            assertEquals("v0.7.0.1", notes.first().version)
+            assertEquals("v0.7.0.3", notes.first().version)
+            assertTrue(notes.any { it.version == "v0.7.0.2" })
+            assertTrue(notes.any { it.version == "v0.7.0.1" })
             assertTrue(notes.any { it.version == "v0.6.1.0" })
             assertTrue(notes.any { it.version == "v0.6.0.0" })
             assertTrue(notes.any { it.version == "v0.5.1.0" })

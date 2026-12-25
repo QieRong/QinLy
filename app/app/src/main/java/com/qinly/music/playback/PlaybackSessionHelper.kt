@@ -2,6 +2,8 @@ package com.qinly.music.playback
 
 import android.content.Context
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -54,6 +56,33 @@ internal object PlaybackSessionHelper {
         if (size <= 0) return -1
         val base = if (currentIndex in 0 until size) currentIndex else 0
         return ((base + delta) % size + size) % size
+    }
+
+    /** 将最新本地曲库扫描到的元信息（歌名/歌手/专辑/时长）同步回当前播放队列，保持原顺序与在线曲目不变。 */
+    fun syncQueueMetadata(queue: List<Track>, freshTracks: List<Track>): Pair<List<Track>, Boolean> {
+        if (queue.isEmpty() || freshTracks.isEmpty()) return queue to false
+        val byId = freshTracks.associateBy { it.id }
+        val byUri = freshTracks.mapNotNull { t -> t.uri?.let { it to t } }.toMap()
+        var changed = false
+        val updated = queue.map { item ->
+            if (item.source != TrackSource.Local) return@map item
+            val fresh = byId[item.id] ?: item.uri?.let(byUri::get) ?: return@map item
+            val merged = item.copy(
+                title = fresh.title,
+                artist = fresh.artist,
+                album = fresh.album,
+                duration = fresh.duration,
+                durationMs = fresh.durationMs,
+                dateAdded = fresh.dateAdded,
+            )
+            if (merged != item) {
+                changed = true
+                merged
+            } else {
+                item
+            }
+        }
+        return (if (changed) updated else queue) to changed
     }
 
     /** 恢复上次保存的播放列表与断点位置。 */
@@ -128,6 +157,148 @@ internal object PlaybackSessionHelper {
         }
         return updated to nextIndex
     }
+
+    /** 检查设备当前是否具备已验证外网连接；无权限或系统服务异常时保守返回 true，未验证网络按断网阻断连跳。 */
+    fun hasActiveNetwork(context: Context?): Boolean {
+        val ctx = context ?: return true
+        return try {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return true
+            val net = cm.activeNetwork
+            val caps = net?.let(cm::getNetworkCapabilities)
+            PlaybackFailureSkipPolicy.isGlobalNetworkAvailable(
+                permissionAvailable = true,
+                hasActiveNetwork = net != null,
+                hasInternetCapability = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
+                hasValidatedCapability = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            )
+        } catch (_: SecurityException) {
+            PlaybackFailureSkipPolicy.isGlobalNetworkAvailable(
+                permissionAvailable = false,
+                hasActiveNetwork = false,
+                hasInternetCapability = false,
+                hasValidatedCapability = false,
+            )
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    /** 检查异常原因链中是否包含权限拒绝，避免对存储权限失效触发连续跳歌。 */
+    fun hasSecurityException(error: Throwable?): Boolean =
+        generateSequence(error) { it.cause }.any { it is SecurityException }
+
+    /** 构造保留已有封面字节的 MediaItem 更新副本，供元数据刷新共用。 */
+    fun rebuildItemPreservingArtwork(context: Context?, track: Track, item: MediaItem): MediaItem {
+        val rebuilt = track.toMediaItem(context, item.localConfiguration?.uri?.toString()).mediaMetadata
+        val preserved = rebuilt.buildUpon()
+            .setArtworkData(item.mediaMetadata.artworkData, item.mediaMetadata.artworkDataType)
+            .build()
+        return item.buildUpon().setMediaMetadata(preserved).build()
+    }
+
+    /** 将异步加载的封面字节写入当前 MediaItem 元数据。 */
+    fun withArtworkMetadata(item: MediaItem, artworkBytes: ByteArray): MediaItem {
+        val metadata = item.mediaMetadata.buildUpon()
+            .setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            .build()
+        return item.buildUpon().setMediaMetadata(metadata).build()
+    }
+
+    /** 构造挂载 ReplayGain 处理器与音乐音频属性的 ExoPlayer 实例（唤醒模式由 S2 动态切换）。 */
+    @androidx.annotation.OptIn(UnstableApi::class)
+    fun buildExoPlayer(
+        app: Context,
+        processor: AudioProcessor,
+        listener: androidx.media3.common.Player.Listener,
+    ): ExoPlayer = ExoPlayer.Builder(app, createAudioRenderersFactory(app, processor))
+        .setMediaSourceFactory(playbackMediaFactory(app))
+        .setHandleAudioBecomingNoisy(true) // 拔出有线耳机或断开蓝牙时自动暂停，防止意外外放
+        .setWakeMode(C.WAKE_MODE_LOCAL)
+        .build().apply {
+            val attrs = androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+            setAudioAttributes(attrs, true)
+            addListener(listener)
+        }
+
+    /** 构造附带随机轮次预览的状态副本。 */
+    fun withShufflePreview(state: PlaybackState, shuffle: ShuffleRound): PlaybackState {
+        val isShuffle = state.mode == PlayMode.Shuffle
+        return state.copy(
+            shuffleOrder = if (isShuffle) shuffle.playbackOrder else emptyList(),
+            nextShuffleId = if (isShuffle) shuffle.peekNext() else null,
+        )
+    }
+
+    /** 采样当前播放器进度快照，供高频流与低频状态同步共用。 */
+    fun samplePosition(player: ExoPlayer, state: PlaybackState): PlaybackPosition? {
+        val currentId = state.current?.id ?: return null
+        if (currentId != player.currentMediaItem?.mediaId || !state.hasQueue) return null
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val duration = player.duration.coerceAtLeast(0L)
+        val canSeek = state.error == null && duration > 0 && player.isCurrentMediaItemSeekable &&
+            (player.playbackState == androidx.media3.common.Player.STATE_READY ||
+                player.playbackState == androidx.media3.common.Player.STATE_ENDED)
+        return PlaybackPosition(currentId, pos, duration, canSeek)
+    }
+
+    /** 持久化播放会话与断点，并返回已写入的进度位置。 */
+    fun persistSnapshot(
+        ctx: Context,
+        state: PlaybackState,
+        player: ExoPlayer?,
+        livePosition: PlaybackPosition,
+        writeQueue: Boolean,
+        checkpoint: PlaybackCheckpointTracker,
+    ) {
+        val posMs = player?.takeIf { it.currentMediaItem?.mediaId == state.current?.id }?.currentPosition
+            ?: livePosition.positionFor(state.current?.id).takeIf { it > 0L }
+            ?: state.positionMs
+        AppPrefs.savePlayback(ctx, state.current, state.queue.takeIf { writeQueue }, state.mode.name, posMs)
+        checkpoint.onPersisted(state.current?.id, posMs, android.os.SystemClock.elapsedRealtime())
+    }
+
+    /** 统一将播放器异常归类为可跳过单曲故障或不可跳过故障。 */
+    fun classifyPlayerFailure(
+        context: Context?,
+        error: PlaybackException,
+        resolvedUri: String?,
+        track: Track,
+        wantsPlayback: Boolean,
+        audioFocusLost: Boolean,
+    ): PlaybackFailureSkipPolicy.FailureKind {
+        val isNet = PlaybackWakeModePolicy.isNetworkUri(resolvedUri ?: track.uri) ||
+            (resolvedUri == null && track.source != TrackSource.Local)
+        return PlaybackFailureSkipPolicy.classifyPlayerError(
+            errorCode = error.errorCode,
+            hasSecurityException = hasSecurityException(error),
+            offlineOnly = context?.let(AppPrefs::offlineOnly) == true,
+            networkConnected = hasActiveNetwork(context),
+            wantsPlayback = wantsPlayback,
+            audioFocusLost = audioFocusLost,
+            isNetworkMedia = isNet,
+        )
+    }
+
+    /** 校验移除撤销闭包是否仍对当前会话有效，避免覆写切歌或二次编辑后的队列。 */
+    fun canUndoQueueRemoval(now: PlaybackState, after: PlaybackState): Boolean =
+        now.queue === after.queue && now.mode == after.mode &&
+            now.current?.id == after.current?.id && now.shuffleOrder == after.shuffleOrder
+
+    /** 统一将直链/本地 URI 解析空结果归类。 */
+    fun classifyResolveFailure(
+        context: Context?,
+        isLocalTrack: Boolean,
+        wantsPlayback: Boolean,
+        audioFocusLost: Boolean,
+    ): PlaybackFailureSkipPolicy.FailureKind = PlaybackFailureSkipPolicy.classifyResolveFailure(
+        offlineOnly = context?.let(AppPrefs::offlineOnly) == true,
+        networkConnected = hasActiveNetwork(context),
+        wantsPlayback = wantsPlayback,
+        audioFocusLost = audioFocusLost,
+        isLocalTrack = isLocalTrack,
+    )
 
     /** 在线曲目因临时直链过期返回 401/403/404/410 时，允许自动刷新直链重试一次。 */
     fun shouldRefreshLink(track: Track, error: PlaybackException, alreadyRefreshed: Boolean): Boolean {

@@ -1,7 +1,10 @@
 package com.qinly.music.i18n
 
 import com.qinly.music.data.MusicSourceConfig
+import com.qinly.music.data.PresetMusicFreePlugin
 import com.qinly.music.data.SourceOption
+import com.qinly.music.data.isMusicFreePlugin
+import com.qinly.music.data.isOpenExtension
 
 /** 音源管理、自定义解析源、多源匿名通道与发现空态的六语种文案（UI 绝不出现商业平台实名）。 */
 internal data class SourceManageStrings(
@@ -45,6 +48,12 @@ internal fun AppStrings.catalogSourceLabel(config: MusicSourceConfig?): String {
     if (config.isBuiltin) {
         return config.platformCode?.let(sourceManage.platformLabel) ?: musicSourceName(config.displayCode)
     }
+    if (config.isOpenExtension) return musicSourceName(config.displayCode)
+    if (config.isMusicFreePlugin) {
+        val preset = PresetMusicFreePlugin.find(config.id)
+        if (preset != null) return sourceManagerExtras.presetPluginLabel(preset.code)
+        return config.name.trim().ifEmpty { sourceManagerExtras.presetPluginLabel(config.displayCode) }
+    }
     return config.name.trim().ifEmpty {
         config.displayHost.ifBlank { musicSourceName(config.displayCode) }
     }
@@ -65,8 +74,8 @@ internal val AppStrings.sourceManage: SourceManageStrings
         ZhStrings -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "已导入并启用",
-            lxUpdatedOk = "已更新并启用",
+            lxImportedOk = "已导入（默认关闭）",
+            lxUpdatedOk = "已更新",
             lxOfflineInit = "已保存（播歌时将自动重试初始化）",
             refreshSources = "更新音源",
             refreshingSources = "正在更新音源…",
@@ -97,8 +106,8 @@ internal val AppStrings.sourceManage: SourceManageStrings
         ZhHantStrings -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "已匯入並啟用",
-            lxUpdatedOk = "已更新並啟用",
+            lxImportedOk = "已匯入（預設關閉）",
+            lxUpdatedOk = "已更新",
             lxOfflineInit = "已儲存（播放時將自動重試初始化）",
             refreshSources = "更新音源",
             refreshingSources = "正在更新音源…",
@@ -129,8 +138,8 @@ internal val AppStrings.sourceManage: SourceManageStrings
         JaStrings -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "インポートして有効化しました",
-            lxUpdatedOk = "更新して有効化しました",
+            lxImportedOk = "インポート完了（既定オフ）",
+            lxUpdatedOk = "更新しました",
             lxOfflineInit = "保存済み（再生時に再試行します）",
             refreshSources = "音源を更新",
             refreshingSources = "音源を更新中…",
@@ -161,7 +170,7 @@ internal val AppStrings.sourceManage: SourceManageStrings
         KoStrings -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "가져와 활성화했습니다",
+            lxImportedOk = "가져옴 (기본 꺼짐)",
             lxUpdatedOk = "업데이트했습니다",
             lxOfflineInit = "저장됨 (재생 시 재시도)",
             refreshSources = "음원 업데이트",
@@ -193,8 +202,8 @@ internal val AppStrings.sourceManage: SourceManageStrings
         EsStrings -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "Importada y activada",
-            lxUpdatedOk = "Actualizada y activada",
+            lxImportedOk = "Importada (desactivada por defecto)",
+            lxUpdatedOk = "Actualizada",
             lxOfflineInit = "Guardada (reintentará al reproducir)",
             refreshSources = "Actualizar fuentes",
             refreshingSources = "Actualizando fuentes…",
@@ -225,8 +234,8 @@ internal val AppStrings.sourceManage: SourceManageStrings
         else -> SourceManageStrings(
             lxBadge = "JS",
             v1Badge = "JSON",
-            lxImportedOk = "Imported and enabled",
-            lxUpdatedOk = "Updated and enabled",
+            lxImportedOk = "Imported (disabled by default)",
+            lxUpdatedOk = "Updated",
             lxOfflineInit = "Saved (will retry init on playback)",
             refreshSources = "Refresh sources",
             refreshingSources = "Refreshing sources…",
@@ -257,7 +266,10 @@ internal val AppStrings.sourceManage: SourceManageStrings
     }
 
 internal fun AppStrings.sourceOptionLabel(option: SourceOption): String {
-    val raw = option.resolver?.let { resolverName(it) } ?: catalogSourceLabel(option.config)
+    val raw = option.plugin?.let { p ->
+        PresetMusicFreePlugin.find(p.id)?.let { sourceManagerExtras.presetPluginLabel(it.code) }
+            ?: p.name.trim().ifEmpty { sourceManagerExtras.presetPluginLabel(p.displayCode) }
+    } ?: option.resolver?.let { resolverName(it) } ?: catalogSourceLabel(option.config)
     val label = if (raw.matches(Regex("音源 [E-Z]"))) musicSourceName(raw.takeLast(1)) else raw
     return if (option.ordinal > 1) "$label · ${option.ordinal}" else label
 }

@@ -9,8 +9,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
-import androidx.media3.common.ForwardingPlayer
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
@@ -36,6 +34,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -47,7 +46,6 @@ class PlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @Volatile private var lyricTickerOverlay: String? = null
-    private val metadataListeners = mutableSetOf<Player.Listener>()
     private var lyricsTracker: BackgroundLyricsTracker? = null
     private var listeningTracker: ListeningSessionTracker? = null
     private val listeningEvents = object : Player.Listener {
@@ -68,50 +66,18 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         // 先初始化播放器与 MediaSession，再恢复上次队列，确保首帧元数据完整送达系统会话。
         val player = PlaybackController.init(this)
-        val sessionPlayer = object : ForwardingPlayer(player) {
-            override fun addListener(listener: Player.Listener) {
-                super.addListener(listener)
-                metadataListeners.add(listener)
-            }
-
-            override fun removeListener(listener: Player.Listener) {
-                super.removeListener(listener)
-                metadataListeners.remove(listener)
-            }
-
-            override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().buildUpon()
-                .add(Player.COMMAND_SEEK_TO_NEXT)
-                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                .remove(Player.COMMAND_SET_REPEAT_MODE)
-                .remove(Player.COMMAND_SET_SHUFFLE_MODE)
-                .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
-                .build()
-
-            override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
-            override fun seekToNext() = PlaybackController.next()
-            override fun seekToNextMediaItem() = PlaybackController.next()
-            override fun seekToPrevious() = PlaybackController.previous()
-            override fun seekToPreviousMediaItem() = PlaybackController.previous()
-            override fun seekTo(positionMs: Long) = PlaybackController.seekTo(positionMs)
-            override fun play() = PlaybackController.resume()
-            override fun pause() = PlaybackController.pause()
-
-            /**
-             * 可选锁屏 / 灵动岛（原子岛/超级岛）/ 蓝牙 AVRCP 单行歌词叠加：
-             * 同时写入 subtitle 与 artist，兼顾各厂商实时活动与车机读取字段，
-             * 暂停或关闭开关后立即复原原始艺人信息，0 断流且不重刷高清封面。
-             */
-            override fun getMediaMetadata(): MediaMetadata {
-                val base = super.getMediaMetadata()
-                val line = lyricTickerOverlay ?: return base
-                return base.buildUpon()
-                    .setSubtitle(line)
-                    .setArtist(line)
-                    .build()
-            }
-        }
+        val sessionPlayer = PlaybackSessionPlayer(
+            player = player,
+            isTransitioningForPlayback = { PlaybackController.isTransitioningForPlayback },
+            lyricTickerOverlay = { lyricTickerOverlay },
+            onSeekNext = PlaybackController::next,
+            onSeekPrevious = PlaybackController::previous,
+            onSeekPosition = PlaybackController::seekTo,
+            onPlayCommand = PlaybackController::resume,
+            onPauseCommand = PlaybackController::pause,
+            canDirectPrepare = PlaybackController::canDirectPrepareSessionPlayer,
+            onStopCommand = PlaybackController::stopFromSession,
+        )
         val activity = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -233,9 +199,16 @@ class PlaybackService : MediaSessionService() {
             }.collect { nextLine ->
                 if (lyricTickerOverlay != nextLine) {
                     lyricTickerOverlay = nextLine
-                    val updated = sessionPlayer.mediaMetadata
-                    metadataListeners.toList().forEach { it.onMediaMetadataChanged(updated) }
+                    sessionPlayer.notifyMetadataOverlayChanged()
                 }
+            }
+        }
+
+        serviceScope.launch {
+            PlaybackController.transitioningForPlayback.drop(1).collect {
+                // 过渡开始或结束（含终态失败与用户取消）时即时同步会话状态并交由 onUpdateNotification 统一裁决前台态。
+                sessionPlayer.notifyTransitionStateChanged()
+                triggerNotificationUpdate()
             }
         }
 
@@ -247,9 +220,9 @@ class PlaybackService : MediaSessionService() {
         val state = PlaybackController.state.value
         val currentId = state.current?.id
         val isFav = currentId != null && AppPrefs.isFavorite(this, currentId)
-        val favoriteButton = CommandButton.Builder()
+        val favoriteButton = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setSessionCommand(CMD_TOGGLE_FAVORITE)
-            .setIconResId(if (isFav) R.drawable.ic_media_heart_filled else R.drawable.ic_media_heart)
+            .setCustomIconResId(if (isFav) R.drawable.ic_media_heart_filled else R.drawable.ic_media_heart)
             .setDisplayName(if (isFav) s.unfavorite else s.favorite)
             .setEnabled(currentId != null)
             .build()
@@ -258,9 +231,9 @@ class PlaybackService : MediaSessionService() {
             PlayMode.RepeatOne -> R.drawable.ic_media_repeat_1 to s.repeatOne
             PlayMode.Shuffle -> R.drawable.ic_media_shuffle to s.shuffle
         }
-        val modeButton = CommandButton.Builder()
+        val modeButton = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setSessionCommand(CMD_CYCLE_MODE)
-            .setIconResId(modeIcon)
+            .setCustomIconResId(modeIcon)
             .setDisplayName(modeLabel)
             .setEnabled(true)
             .build()
@@ -269,12 +242,23 @@ class PlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = session
 
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        // 息屏后台跳过坏歌并异步解析下一首期间保留前台播放会话，终态停播或暂停后立即正常释放。
+        val keepForeground = startInForegroundRequired ||
+            (PlaybackController.isTransitioningForPlayback && !session.player.currentTimeline.isEmpty)
+        super.onUpdateNotification(session, keepForeground)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         PlaybackController.persist()
-        if (!session.player.playWhenReady) {
-            stopSelf()
+        if (PlaybackFailureSkipPolicy.shouldStopServiceOnTaskRemoved(
+                playWhenReady = session.player.playWhenReady,
+                transitioningForPlayback = PlaybackController.isTransitioningForPlayback,
+            )
+        ) {
+            pauseAllPlayersAndStopSelf()
         }
-        super.onTaskRemoved(rootIntent)
+        // 持续播放或后台跳歌过渡期间不委托 super.onTaskRemoved，防止 Media3 默认逻辑按短暂空闲误停服务。
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -309,7 +293,7 @@ class PlaybackService : MediaSessionService() {
 /** 命中内存封面缓存时直接返回已完成 Future，走 Media3 同步快路径避免先推 art:null 空帧。 */
 @OptIn(UnstableApi::class)
 private class SessionBitmapLoader(context: Context) : BitmapLoader {
-    private val fallback = DataSourceBitmapLoader(context)
+    private val fallback = DataSourceBitmapLoader.Builder(context).build()
 
     override fun supportsMimeType(mimeType: String): Boolean = fallback.supportsMimeType(mimeType)
 

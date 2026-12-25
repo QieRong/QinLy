@@ -70,7 +70,7 @@ class PresetResolverTest {
             assertEquals(strings.wbUi.offlineModeBlocked, strings.resolverError(ResolverResult.Offline))
             assertEquals(strings.musicSourceLinkUnavailable, strings.resolverError(ResolverResult.Unavailable))
             val errors = ResolverResult.entries.mapNotNull { strings.resolverError(it) }
-            assertEquals(4, errors.distinct().size)
+            assertEquals(5, errors.distinct().size)
             for (text in errors) {
                 assertTrue(text.isNotBlank())
                 assertFalse("://" in text)
